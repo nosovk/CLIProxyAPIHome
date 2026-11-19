@@ -258,7 +258,13 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	refreshNextRetryAfter := auth.NextRetryAfter
 	refreshRuntimeBlocked := auth.RuntimeRefreshBlocked
 
+	genericCodex429Changed := observeGenericCodex429(auth, &result, resultModel, now, disableCooling)
 	transition.CredentialFeedback = m.applySDKResult(auth, result, resultModel, now, disableCooling)
+	if genericCodex429Changed {
+		// Other Home nodes share the cross-model observation window.
+		transition.SchedulingChanged = true
+		transition.RequiresAuthority = true
+	}
 	if state := auth.ModelStates[resultModel]; state != nil {
 		transition.setModelQuota = state.Quota.Exceeded
 		transition.clearModelQuota = !state.Quota.Exceeded
@@ -454,6 +460,7 @@ func (m *Manager) adoptPersistedResultState(result Result, resultModel string, p
 	}
 	local.ModelStates = persisted.ModelStates
 	local.CredentialCooldowns = sdk.CloneCredentialCooldowns(persisted.CredentialCooldowns)
+	local.GenericCodex429 = persisted.GenericCodex429.Clone()
 	local.CredentialObservedAt = persisted.CredentialObservedAt
 	local.DevinQuotaObservedAt = persisted.DevinQuotaObservedAt
 	local.QuotaResetAt = persisted.QuotaResetAt

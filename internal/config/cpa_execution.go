@@ -17,6 +17,11 @@ func (cfg *Config) ValidateHomePolicies() error {
 		return fmt.Errorf("routing.session-affinity-rebind-on must be any, quota, or never")
 	}
 	cfg.Routing.SessionAffinityRebindOn = mode
+	requestLogFormat := strings.ToLower(strings.TrimSpace(cfg.RequestLogFormat))
+	if requestLogFormat != "" && requestLogFormat != "text" && requestLogFormat != "json" {
+		return fmt.Errorf("observability.logs.request-log-format must be text or json")
+	}
+	cfg.RequestLogFormat = requestLogFormat
 	if errValidate := cfg.Antigravity.Validate(); errValidate != nil {
 		return errValidate
 	}
