@@ -339,7 +339,7 @@ func retryableCoordinatorError(err error) bool {
 	if errors.Is(err, ErrHomeIncarnationFenced) || errors.Is(err, ErrHomeIncarnationInactive) || errors.Is(err, ErrHomeIncarnationNotFound) {
 		return false
 	}
-	if IsLifecycleTimeout(err) {
+	if IsLifecycleTimeout(err) || isSQLiteLockContention(err) {
 		return true
 	}
 	var pgErr *pgconn.PgError
@@ -353,6 +353,22 @@ func retryableCoordinatorError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// isSQLiteLockContention reports whether err is SQLITE_BUSY or SQLITE_LOCKED,
+// including extended codes such as SQLITE_BUSY_SNAPSHOT. Another process (for
+// example a backup replicator) can briefly hold the SQLite write lock.
+func isSQLiteLockContention(err error) bool {
+	var coded interface{ Code() int }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.Code() & 0xff {
+	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Coordinator) runLifecycleCleanupLoop(ctx context.Context) {
