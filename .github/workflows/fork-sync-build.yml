@@ -32,7 +32,7 @@ permissions:
 env:
   TARGET_BRANCH: fix/home-json-logs-codex-429
   UPSTREAM_REPO: https://github.com/router-for-me/CLIProxyAPIHome.git
-  UPSTREAM_BRANCH: main
+  UPSTREAM_BRANCH: dev
   DEPLOY_REPO: hex-drift/ai-gate
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
