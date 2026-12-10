@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -26,8 +27,9 @@ const (
 	quotaScopeModel             = "model"
 	quotaScopeCredential        = "credential"
 	quotaReasonCredential       = "credential_quota"
-	providerQuotaHintMaxHorizon = 60 * 24 * time.Hour
-	genericCodex429Window       = 5 * time.Minute
+	providerQuotaHintMaxHorizon   = 60 * 24 * time.Hour
+	transientRetryAfterMaxHorizon = time.Hour
+	genericCodex429Window         = 5 * time.Minute
 	genericCodex429Cooldown     = 5 * time.Minute
 	genericCodex429ModelLimit   = 2
 )
@@ -402,7 +404,7 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 			if disableCooling {
 				state.NextRetryAfter = time.Time{}
 			} else {
-				state.NextRetryAfter = now.Add(time.Minute)
+				state.NextRetryAfter = transientCooldownAfterFailure(state.NextRetryAfter, now, result)
 			}
 		default:
 			state.NextRetryAfter = time.Time{}
@@ -1291,6 +1293,41 @@ func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (
 	return deadline, nextLevel
 }
 
+// transientCooldownAfterFailure returns the recovery deadline for transient
+// upstream failures (408/500/502/503/504), honoring bounded Retry-After hints
+// (for example Codex server_is_overloaded headers) while keeping the 1-minute
+// baseline floor and never shortening an already-open later cooldown.
+func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, result Result) time.Time {
+	deadline := now.Add(time.Minute)
+
+	hintAnchor := now
+	if !result.ObservedAt.IsZero() && result.ObservedAt.Before(now) {
+		hintAnchor = result.ObservedAt
+	}
+	if result.RetryAfter != nil && *result.RetryAfter > 0 {
+		delay := *result.RetryAfter
+		if delay > transientRetryAfterMaxHorizon {
+			delay = transientRetryAfterMaxHorizon
+		}
+		if hinted := hintAnchor.Add(delay); hinted.After(deadline) {
+			deadline = hinted
+		}
+	}
+	if result.ResetAt != nil && result.ResetAt.After(now) {
+		resetDeadline := result.ResetAt.UTC()
+		if maxDeadline := now.Add(transientRetryAfterMaxHorizon); resetDeadline.After(maxDeadline) {
+			resetDeadline = maxDeadline
+		}
+		if resetDeadline.After(deadline) {
+			deadline = resetDeadline
+		}
+	}
+	if currentNextRetry.After(deadline) && currentNextRetry.Sub(now) <= providerQuotaHintMaxHorizon {
+		deadline = currentNextRetry
+	}
+	return deadline.UTC()
+}
+
 // quotaResetTime normalizes a supported provider hint to a bounded absolute deadline.
 func (r Result) quotaResetTime(now time.Time) time.Time {
 	provider := strings.ToLower(strings.TrimSpace(r.Provider))
@@ -1451,56 +1488,141 @@ func matchRequestScopedErrorActionForResult(auth *Auth, err *Error, cfg *config.
 }
 
 func parseUsageRetryHints(provider, body string, statusCode int) (*time.Duration, *time.Time) {
-	if statusCode != http.StatusTooManyRequests || !gjson.Valid(body) {
+	if !gjson.Valid(body) {
 		return nil, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "antigravity":
-		details := gjson.Get(body, "error.details")
-		if !details.Exists() || !details.IsArray() {
-			return nil, nil
-		}
-
-		var retryAfter *time.Duration
-		var resetAt *time.Time
-		for _, detail := range details.Array() {
-			switch detail.Get("@type").String() {
-			case "type.googleapis.com/google.rpc.RetryInfo":
-				if retryAfter == nil {
-					retryAfter = parseDurationPointer(detail.Get("retryDelay").String())
-				}
-			case "type.googleapis.com/google.rpc.ErrorInfo":
-				if resetAt == nil {
-					value := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").String())
-					if value != "" {
-						parsedResetAt, errParse := time.Parse(time.RFC3339Nano, value)
-						if errParse == nil {
-							parsedResetAt = parsedResetAt.UTC()
-							resetAt = &parsedResetAt
+	switch statusCode {
+	case http.StatusTooManyRequests:
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "antigravity":
+			details := gjson.Get(body, "error.details")
+			if details.Exists() && details.IsArray() {
+				var retryAfter *time.Duration
+				var resetAt *time.Time
+				for _, detail := range details.Array() {
+					switch detail.Get("@type").String() {
+					case "type.googleapis.com/google.rpc.RetryInfo":
+						if retryAfter == nil {
+							retryAfter = parseDurationPointer(detail.Get("retryDelay").String())
+						}
+					case "type.googleapis.com/google.rpc.ErrorInfo":
+						if resetAt == nil {
+							value := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").String())
+							if value != "" {
+								parsedResetAt, errParse := time.Parse(time.RFC3339Nano, value)
+								if errParse == nil {
+									parsedResetAt = parsedResetAt.UTC()
+									resetAt = &parsedResetAt
+								}
+							}
 						}
 					}
 				}
+				if retryAfter != nil || resetAt != nil {
+					return retryAfter, resetAt
+				}
+			}
+		case "codex":
+			if strings.TrimSpace(gjson.Get(body, "error.type").String()) == "usage_limit_reached" {
+				var resetAt *time.Time
+				if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_at")); ok {
+					parsedResetAt := time.Unix(seconds, 0).UTC()
+					resetAt = &parsedResetAt
+				}
+				var retryAfter *time.Duration
+				if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_in_seconds")); ok {
+					duration := time.Duration(seconds) * time.Second
+					retryAfter = &duration
+				}
+				if retryAfter != nil || resetAt != nil {
+					return retryAfter, resetAt
+				}
 			}
 		}
-		return retryAfter, resetAt
-	case "codex":
-		if strings.TrimSpace(gjson.Get(body, "error.type").String()) != "usage_limit_reached" {
-			return nil, nil
-		}
-		var resetAt *time.Time
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_at")); ok {
-			parsedResetAt := time.Unix(seconds, 0).UTC()
-			resetAt = &parsedResetAt
-		}
-		var retryAfter *time.Duration
-		if seconds, ok := parseUsageHintSeconds(gjson.Get(body, "error.resets_in_seconds")); ok {
-			duration := time.Duration(seconds) * time.Second
-			retryAfter = &duration
-		}
-		return retryAfter, resetAt
+		return parseJSONRetryAfterHeaders(body)
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return parseJSONRetryAfterHeaders(body)
 	default:
 		return nil, nil
 	}
+}
+
+// parseJSONRetryAfterHeaders extracts Retry-After / Retry-After-Ms hints embedded
+// in JSON error payloads (e.g. Codex SSE server_is_overloaded events).
+func parseJSONRetryAfterHeaders(body string) (*time.Duration, *time.Time) {
+	for _, path := range []string{"error.headers", "response.error.headers", "headers"} {
+		container := gjson.Get(body, path)
+		if !container.Exists() || !container.IsObject() {
+			continue
+		}
+		var msDuration *time.Duration
+		var secDuration *time.Duration
+		var httpDate *time.Time
+		container.ForEach(func(key, val gjson.Result) bool {
+			name := strings.ToLower(strings.TrimSpace(key.String()))
+			raw := strings.TrimSpace(val.String())
+			if raw == "" {
+				return true
+			}
+			switch name {
+			case "retry-after-ms":
+				if msDuration == nil {
+					if ms, ok := parsePositiveMillis(raw); ok {
+						d := time.Duration(ms) * time.Millisecond
+						msDuration = &d
+					}
+				}
+			case "retry-after":
+				if secDuration == nil && httpDate == nil {
+					if d, ok := parsePositiveSeconds(raw); ok {
+						secDuration = &d
+					} else if ts, errTime := http.ParseTime(raw); errTime == nil {
+						utc := ts.UTC()
+						httpDate = &utc
+					}
+				}
+			}
+			return true
+		})
+		if msDuration != nil {
+			return msDuration, nil
+		}
+		if secDuration != nil {
+			return secDuration, nil
+		}
+		if httpDate != nil {
+			return nil, httpDate
+		}
+	}
+	return nil, nil
+}
+
+func parsePositiveMillis(raw string) (int64, bool) {
+	ms, errParse := strconv.ParseInt(raw, 10, 64)
+	const maxMillis = int64(providerQuotaHintMaxHorizon / time.Millisecond)
+	if errParse != nil || ms <= 0 || ms > maxMillis {
+		return 0, false
+	}
+	return ms, true
+}
+
+func parsePositiveSeconds(raw string) (time.Duration, bool) {
+	const maxSeconds = int64(providerQuotaHintMaxHorizon / time.Second)
+	if secs, errInt := strconv.ParseInt(raw, 10, 64); errInt == nil {
+		if secs <= 0 || secs > maxSeconds {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	secsFloat, errFloat := strconv.ParseFloat(raw, 64)
+	if errFloat != nil || math.IsNaN(secsFloat) || math.IsInf(secsFloat, 0) || secsFloat <= 0 || secsFloat > float64(maxSeconds) {
+		return 0, false
+	}
+	d := time.Duration(secsFloat * float64(time.Second))
+	if d <= 0 {
+		return 0, false
+	}
+	return d, true
 }
 
 func parseUsageHintSeconds(value gjson.Result) (int64, bool) {
