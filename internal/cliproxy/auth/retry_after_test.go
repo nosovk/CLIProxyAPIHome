@@ -123,6 +123,18 @@ func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {
 		if !got.Equal(want) {
 			t.Fatalf("transientCooldownAfterFailure() = %v, want %v", got, want)
 		}
+
+		// HTTP-date cap is also anchored to ObservedAt so late redelivery cannot extend the cap.
+		lateObservedAt := now.Add(-30 * time.Minute)
+		farReset := lateObservedAt.Add(3 * time.Hour)
+		gotResetCap := transientCooldownAfterFailure(time.Time{}, now, Result{
+			ObservedAt: lateObservedAt,
+			ResetAt:    &farReset,
+		})
+		wantResetCap := lateObservedAt.Add(transientRetryAfterMaxHorizon).UTC()
+		if !gotResetCap.Equal(wantResetCap) {
+			t.Fatalf("transientCooldownAfterFailure(resetAt cap) = %v, want %v", gotResetCap, wantResetCap)
+		}
 	})
 
 	t.Run("caps_excessive_retry_after_and_preserves_1m_floor", func(t *testing.T) {

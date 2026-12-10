@@ -1315,7 +1315,7 @@ func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, re
 	}
 	if result.ResetAt != nil && result.ResetAt.After(now) {
 		resetDeadline := result.ResetAt.UTC()
-		if maxDeadline := now.Add(transientRetryAfterMaxHorizon); resetDeadline.After(maxDeadline) {
+		if maxDeadline := hintAnchor.Add(transientRetryAfterMaxHorizon); resetDeadline.After(maxDeadline) {
 			resetDeadline = maxDeadline
 		}
 		if resetDeadline.After(deadline) {
