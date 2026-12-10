@@ -49,6 +49,19 @@ func TestUsagePayloadObservedAtValidatesTiming(t *testing.T) {
 				if !validRedelivery || !redelivered.Equal(got) {
 					t.Fatalf("redelivery changed accepted event time: %v, %v", redelivered, validRedelivery)
 				}
+				startedAt, completedAt, validTiming := usagePayloadTiming(payload, now)
+				if !validTiming || !completedAt.Equal(got) {
+					t.Fatalf("usagePayloadTiming() = (%v, %v, %v), want completed=%v valid=true", startedAt, completedAt, validTiming, got)
+				}
+				if test.timestamp == "" && !startedAt.IsZero() {
+					t.Fatalf("legacy payload startedAt = %v, want zero", startedAt)
+				}
+				if test.timestamp != "" {
+					wantStarted, _ := time.Parse(time.RFC3339Nano, test.timestamp)
+					if !startedAt.Equal(wantStarted.UTC()) {
+						t.Fatalf("startedAt = %v, want %v", startedAt, wantStarted.UTC())
+					}
+				}
 			}
 		})
 	}
