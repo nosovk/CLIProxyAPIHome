@@ -23,10 +23,12 @@ type quotaResetTimeCache struct {
 	loadedAt  time.Time
 	retryAt   time.Time
 	ttl       time.Duration
+	gen       uint64
 }
 
 type quotaResetWindowRow struct {
 	CredentialID  string     `gorm:"column:credential_id"`
+	Mode          string     `gorm:"column:mode"`
 	Status        string     `gorm:"column:status"`
 	Remaining     *float64   `gorm:"column:remaining"`
 	ResetAt       *time.Time `gorm:"column:reset_at"`
@@ -48,6 +50,7 @@ func (r *Repository) InvalidateQuotaResetCache() {
 		return
 	}
 	r.quotaResetCache.mu.Lock()
+	r.quotaResetCache.gen++
 	r.quotaResetCache.loadedAt = time.Time{}
 	r.quotaResetCache.retryAt = time.Time{}
 	r.quotaResetCache.mu.Unlock()
@@ -65,11 +68,11 @@ func (r *Repository) QuotaResetTimes(ctx context.Context, now time.Time) map[str
 		now = now.UTC()
 	}
 	cacheNow := time.Now()
-	if cached, fresh := r.quotaResetCache.read(cacheNow); fresh {
+	if cached, _, fresh := r.quotaResetCache.read(cacheNow); fresh {
 		return cached
 	}
 	if ctx != nil && ctx.Err() != nil {
-		stale, _ := r.quotaResetCache.read(cacheNow)
+		stale, _, _ := r.quotaResetCache.read(cacheNow)
 		return stale
 	}
 
@@ -77,16 +80,17 @@ func (r *Repository) QuotaResetTimes(ctx context.Context, now time.Time) map[str
 	defer r.quotaResetCache.refreshMu.Unlock()
 
 	cacheNow = time.Now()
-	if cached, fresh := r.quotaResetCache.read(cacheNow); fresh {
+	cached, observedGen, fresh := r.quotaResetCache.read(cacheNow)
+	if fresh {
 		return cached
 	}
 
 	resets, errLoad := r.loadQuotaResetTimes(ctx, now)
 	if errLoad != nil {
 		log.WithError(errLoad).Warn("cluster: failed to refresh quota reset cache; using last known values")
-		return r.quotaResetCache.recordError(cacheNow)
+		return r.quotaResetCache.recordError(cacheNow, observedGen)
 	}
-	return r.quotaResetCache.store(resets, cacheNow)
+	return r.quotaResetCache.store(resets, cacheNow, observedGen)
 }
 
 func (c *quotaResetTimeCache) effectiveTTL() time.Duration {
@@ -96,33 +100,39 @@ func (c *quotaResetTimeCache) effectiveTTL() time.Duration {
 	return defaultQuotaResetCacheTTL
 }
 
-func (c *quotaResetTimeCache) read(now time.Time) (map[string]time.Time, bool) {
+func (c *quotaResetTimeCache) read(now time.Time) (map[string]time.Time, uint64, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if !c.loadedAt.IsZero() && now.Sub(c.loadedAt) < c.effectiveTTL() {
-		return c.entries, true
+		return c.entries, c.gen, true
 	}
 	if !c.retryAt.IsZero() && now.Before(c.retryAt) {
-		return c.entries, true
+		return c.entries, c.gen, true
 	}
-	return c.entries, false
+	return c.entries, c.gen, false
 }
 
-func (c *quotaResetTimeCache) store(entries map[string]time.Time, now time.Time) map[string]time.Time {
+func (c *quotaResetTimeCache) store(entries map[string]time.Time, now time.Time, expectedGen uint64) map[string]time.Time {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != expectedGen {
+		// An invalidation raced with this in-flight DB read; return the read
+		// snapshot to the caller without marking the cache fresh.
+		return entries
+	}
 	c.entries = entries
 	c.loadedAt = now
 	c.retryAt = time.Time{}
-	c.mu.Unlock()
 	return entries
 }
 
-func (c *quotaResetTimeCache) recordError(now time.Time) map[string]time.Time {
+func (c *quotaResetTimeCache) recordError(now time.Time, expectedGen uint64) map[string]time.Time {
 	c.mu.Lock()
-	c.retryAt = now.Add(defaultQuotaResetCacheErrorBackoff)
-	entries := c.entries
-	c.mu.Unlock()
-	return entries
+	defer c.mu.Unlock()
+	if c.gen == expectedGen {
+		c.retryAt = now.Add(defaultQuotaResetCacheErrorBackoff)
+	}
+	return c.entries
 }
 
 func (r *Repository) loadQuotaResetTimes(ctx context.Context, now time.Time) (map[string]time.Time, error) {
@@ -137,8 +147,8 @@ func (r *Repository) loadQuotaResetTimes(ctx context.Context, now time.Time) (ma
 	var rows []quotaResetWindowRow
 	errQuery := db.WithContext(queryCtx).
 		Table(QuotaWindowRecord{}.TableName()).
-		Select("credential_id, status, remaining, reset_at, window_seconds").
-		Where("reset_at IS NOT NULL AND is_unlimited = ?", false).
+		Select("credential_id, mode, status, remaining, reset_at, window_seconds").
+		Where("reset_at IS NOT NULL AND is_unlimited = ? AND mode = ?", false, "rolling").
 		Find(&rows).Error
 	if errQuery != nil {
 		return nil, errQuery
@@ -165,6 +175,9 @@ func selectGoverningQuotaResets(rows []quotaResetWindowRow, now time.Time) map[s
 	for _, row := range rows {
 		credID := strings.TrimSpace(row.CredentialID)
 		if credID == "" || row.ResetAt == nil {
+			continue
+		}
+		if mode := strings.TrimSpace(row.Mode); mode != "" && !strings.EqualFold(mode, "rolling") {
 			continue
 		}
 		resetAt := row.ResetAt.UTC()
