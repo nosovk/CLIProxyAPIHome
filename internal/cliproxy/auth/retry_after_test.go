@@ -100,6 +100,26 @@ func TestParseUsageRetryHintsOverloadJSONHeaders(t *testing.T) {
 			t.Fatalf("parseUsageRetryHints(http-date) = (%v, %v), want (nil, %v)", delay, resetAt, target)
 		}
 	})
+
+	t.Run("codex_429_valid_provider_hint_outranks_header_http_date", func(t *testing.T) {
+		soonDate := time.Now().UTC().Add(10 * time.Second).Format(http.TimeFormat)
+		body := `{"error":{"type":"usage_limit_reached","resets_in_seconds":300,"headers":{"Retry-After":"` + soonDate + `"}}}`
+		delay, resetAt := parseUsageRetryHints("codex", body, http.StatusTooManyRequests)
+		if resetAt != nil || delay == nil || *delay != 300*time.Second {
+			t.Fatalf("parseUsageRetryHints(provider vs header) = (%v, %v), want (300s, nil)", delay, resetAt)
+		}
+	})
+
+	t.Run("claude_429_header_retry_after_reaches_quota_cooldown", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+		body := `{"type":"error","error":{"type":"rate_limit_error","headers":{"retry-after":"300"}}}`
+		res := NewUsageResult("claude-auth", "claude", "claude-opus-5-5", http.StatusTooManyRequests, body)
+		deadline, _ := quotaCooldownAfterFailure(QuotaState{}, now, res)
+		want := now.Add(300 * time.Second)
+		if !deadline.Equal(want) {
+			t.Fatalf("claude 429 deadline = %v, want %v", deadline, want)
+		}
+	})
 }
 
 func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {

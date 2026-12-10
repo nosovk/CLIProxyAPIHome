@@ -1328,12 +1328,8 @@ func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, re
 	return deadline.UTC()
 }
 
-// quotaResetTime normalizes a supported provider hint to a bounded absolute deadline.
+// quotaResetTime normalizes a bounded provider/header retry hint to an absolute deadline.
 func (r Result) quotaResetTime(now time.Time) time.Time {
-	provider := strings.ToLower(strings.TrimSpace(r.Provider))
-	if provider != "antigravity" && provider != "codex" {
-		return time.Time{}
-	}
 	if r.ResetAt != nil && r.ResetAt.After(now) && r.ResetAt.Sub(now) <= providerQuotaHintMaxHorizon {
 		return r.ResetAt.UTC()
 	}
@@ -1531,14 +1527,14 @@ func parseUsageRetryHints(provider, body string, statusCode int) (*time.Duration
 				}
 			}
 		}
-		if retryAfter == nil || resetAt == nil {
-			headerDelay, headerResetAt := parseJSONRetryAfterHeaders(body, providerQuotaHintMaxHorizon)
-			if retryAfter == nil {
-				retryAfter = headerDelay
-			}
-			if resetAt == nil {
-				resetAt = headerResetAt
-			}
+		now := time.Now().UTC()
+		hasUsableResetAt := resetAt != nil && resetAt.After(now) && resetAt.Sub(now) <= providerQuotaHintMaxHorizon
+		if retryAfter != nil || hasUsableResetAt {
+			return retryAfter, resetAt
+		}
+		headerDelay, headerResetAt := parseJSONRetryAfterHeaders(body, providerQuotaHintMaxHorizon)
+		if headerDelay != nil || headerResetAt != nil {
+			return headerDelay, headerResetAt
 		}
 		return retryAfter, resetAt
 	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
