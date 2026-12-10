@@ -46,6 +46,24 @@ func TestParseUsageRetryHintsOverloadJSONHeaders(t *testing.T) {
 			wantDelay: 180 * time.Second,
 		},
 		{
+			name:      "fractional_milliseconds_parsed",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"error":{"headers":{"retry-after-ms":120000.5}}}`,
+			wantDelay: 120000*time.Millisecond + 500*time.Microsecond,
+		},
+		{
+			name:      "long_numeric_503_clamped_instead_of_discarded",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"error":{"headers":{"retry-after":"5270400"}}}`,
+			wantDelay: transientRetryAfterMaxHorizon,
+		},
+		{
+			name:      "codex_429_stale_reset_falls_back_to_retry_after_header",
+			status:    http.StatusTooManyRequests,
+			body:      `{"error":{"type":"usage_limit_reached","resets_at":1,"headers":{"retry-after":"300"}}}`,
+			wantDelay: 300 * time.Second,
+		},
+		{
 			name:    "invalid_retry_after_ignored",
 			status:  http.StatusServiceUnavailable,
 			body:    `{"error":{"headers":{"retry-after":"soon"}}}`,
