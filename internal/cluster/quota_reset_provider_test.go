@@ -24,17 +24,19 @@ func TestSelectGoverningQuotaResetsPrefersLongestWindowAndSkipsExhausted(t *test
 	tPast := now.Add(-1 * time.Hour)
 
 	rows := []quotaResetWindowRow{
-		// Credential with both 5h and 7d healthy: must use 7d reset, not 5h.
-		{CredentialID: "claude-healthy", Status: "healthy", Remaining: &remMid, ResetAt: &t5h, WindowSeconds: &fiveHours},
-		{CredentialID: "claude-healthy", Status: "healthy", Remaining: &remMid, ResetAt: &tWeekHealthy, WindowSeconds: &oneWeek},
+		// Credential with both 5h and 7d healthy plus a longer non-rolling fixed window:
+		// must ignore the fixed window and use the 7d rolling reset.
+		{CredentialID: "claude-healthy", Mode: "rolling", Status: "healthy", Remaining: &remMid, ResetAt: &t5h, WindowSeconds: &fiveHours},
+		{CredentialID: "claude-healthy", Mode: "rolling", Status: "healthy", Remaining: &remMid, ResetAt: &tWeekHealthy, WindowSeconds: &oneWeek},
+		{CredentialID: "claude-healthy", Mode: "fixed", Status: "healthy", Remaining: &remMid, ResetAt: &tWeekExhausted, WindowSeconds: ptrInt64(2592000)},
 		// Credential with exhausted 7d and healthy 5h: must be omitted (not fall back to 5h).
-		{CredentialID: "claude-week-exhausted", Status: "healthy", Remaining: &remMid, ResetAt: &t5h, WindowSeconds: &fiveHours},
-		{CredentialID: "claude-week-exhausted", Status: "exhausted", Remaining: &remZero, ResetAt: &tWeekExhausted, WindowSeconds: &oneWeek},
+		{CredentialID: "claude-week-exhausted", Mode: "rolling", Status: "healthy", Remaining: &remMid, ResetAt: &t5h, WindowSeconds: &fiveHours},
+		{CredentialID: "claude-week-exhausted", Mode: "rolling", Status: "exhausted", Remaining: &remZero, ResetAt: &tWeekExhausted, WindowSeconds: &oneWeek},
 		// Credential with only expired reset_at: must be omitted.
-		{CredentialID: "stale-cred", Status: "healthy", Remaining: &remMid, ResetAt: &tPast, WindowSeconds: &oneWeek},
+		{CredentialID: "stale-cred", Mode: "rolling", Status: "healthy", Remaining: &remMid, ResetAt: &tPast, WindowSeconds: &oneWeek},
 		// Credential with two 7d windows (one exhausted, one healthy): uses healthy 7d window.
-		{CredentialID: "agy-mixed", Status: "exhausted", Remaining: &remZero, ResetAt: &tWeekExhausted, WindowSeconds: &oneWeek},
-		{CredentialID: "agy-mixed", Status: "healthy", Remaining: &remMid, ResetAt: &tWeekHealthy, WindowSeconds: &oneWeek},
+		{CredentialID: "agy-mixed", Mode: "rolling", Status: "exhausted", Remaining: &remZero, ResetAt: &tWeekExhausted, WindowSeconds: &oneWeek},
+		{CredentialID: "agy-mixed", Mode: "rolling", Status: "healthy", Remaining: &remMid, ResetAt: &tWeekHealthy, WindowSeconds: &oneWeek},
 	}
 
 	got := selectGoverningQuotaResets(rows, now)
@@ -52,6 +54,28 @@ func TestSelectGoverningQuotaResetsPrefersLongestWindowAndSkipsExhausted(t *test
 	}
 	if _, exists := got["stale-cred"]; exists {
 		t.Fatalf("stale-cred should not be present when reset_at is in the past")
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func TestQuotaResetCacheGenerationGuardsStalePublish(t *testing.T) {
+	var cache quotaResetTimeCache
+	now := time.Now()
+	_, genBefore, fresh := cache.read(now)
+	if fresh {
+		t.Fatal("empty cache unexpectedly reported fresh")
+	}
+	// Simulate an invalidation racing while a DB read with genBefore is in flight.
+	cache.mu.Lock()
+	cache.gen++
+	cache.loadedAt = time.Time{}
+	cache.mu.Unlock()
+
+	stale := map[string]time.Time{"cred-a": now.Add(time.Hour)}
+	cache.store(stale, now, genBefore)
+	if _, _, freshAfter := cache.read(now); freshAfter {
+		t.Fatal("stale store after invalidation unexpectedly marked cache fresh")
 	}
 }
 
