@@ -10,6 +10,12 @@ import (
 
 // selectorFromConfig derives selector from config.
 func selectorFromConfig(cfg *config.Config, store coreauth.SessionAffinityStore) coreauth.Selector {
+	return selectorFromConfigWithQuota(cfg, store, nil)
+}
+
+// selectorFromConfigWithQuota derives selector from config with an optional
+// quota reset provider for strategies that order candidates by quota expiry.
+func selectorFromConfigWithQuota(cfg *config.Config, store coreauth.SessionAffinityStore, quotaResets coreauth.QuotaResetProvider) coreauth.Selector {
 	// Build the candidate view before applying availability rules.
 	if cfg == nil {
 		return &coreauth.RoundRobinSelector{}
@@ -22,6 +28,8 @@ func selectorFromConfig(cfg *config.Config, store coreauth.SessionAffinityStore)
 		selector = &coreauth.WeightedRoundRobinSelector{}
 	case "fill-first", "fillfirst", "ff":
 		selector = &coreauth.FillFirstSelector{}
+	case "earliest-reset", "earliestreset", "er":
+		selector = coreauth.NewEarliestResetSelector(quotaResets)
 	default:
 		selector = &coreauth.RoundRobinSelector{}
 	}
