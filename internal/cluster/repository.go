@@ -27,6 +27,7 @@ type Repository struct {
 	cpaSnapshotMu            sync.Mutex
 	sessionRootCacheMu       sync.RWMutex
 	sessionRootCache         map[string]string
+	quotaResetCache          quotaResetTimeCache
 	usagePluginPending       sync.Map
 	usagePluginAdmissionOnce sync.Once
 	usagePluginAdmission     chan struct{}
