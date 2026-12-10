@@ -467,3 +467,79 @@ func TestRecordUsagePayloadPlain502StillCooldowns(t *testing.T) {
 		t.Fatalf("plain 502 must keep cooldown, state=%#v", state)
 	}
 }
+
+func TestRecordUsagePayloadInFlight200DoesNotClear502RetryAfterCooldown(t *testing.T) {
+	auth := &coreauth.Auth{
+		ID:       "usage-inflight-502-auth",
+		Index:    "usage-inflight-502-index",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+	}
+	rt := newUsageResultTestRuntime(t, auth)
+
+	base := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Millisecond)
+	inFlightStarted := base
+	failStarted := base.Add(1500 * time.Millisecond)
+	failLatencyMS := int64(822)
+	failObserved := failStarted.Add(time.Duration(failLatencyMS) * time.Millisecond)
+
+	// 1. Fast 502 server_is_overloaded with retry-after: 338s establishes cooldown.
+	errFail := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": %d,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": true,
+		"fail": {
+			"status_code": 502,
+			"body": "{\"error\":{\"message\":\"Our servers are currently overloaded. Please try again later.\",\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"338\",\"retry-after-ms\":\"338000\"}}}"
+		}
+	}`, failStarted.Format(time.RFC3339Nano), failLatencyMS))
+	if errFail != nil {
+		t.Fatalf("RecordUsagePayload(502) error = %v", errFail)
+	}
+
+	cooled, _ := rt.coreManager.GetByID(auth.ID)
+	wantDeadline := failObserved.Add(338 * time.Second)
+	if st := cooled.ModelStates["gpt-6-luna"]; st == nil || !st.Unavailable || !st.NextRetryAfter.Equal(wantDeadline) {
+		t.Fatalf("expected 338s 502 cooldown until %v, got %#v", wantDeadline, st)
+	}
+
+	// 2. Earlier-started streaming 200 completes 15s later and must NOT clear cooldown.
+	errInFlight := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": 17733,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": false
+	}`, inFlightStarted.Format(time.RFC3339Nano)))
+	if errInFlight != nil {
+		t.Fatalf("RecordUsagePayload(in-flight 200) error = %v", errInFlight)
+	}
+
+	afterInFlight, _ := rt.coreManager.GetByID(auth.ID)
+	if st := afterInFlight.ModelStates["gpt-6-luna"]; st == nil || !st.Unavailable || !st.NextRetryAfter.Equal(wantDeadline) {
+		t.Fatalf("in-flight 200 cleared 502 retry-after cooldown: %#v", st)
+	}
+
+	// 3. A newer request started strictly after failObserved DOES clear cooldown.
+	freshStarted := failObserved.Add(2 * time.Second)
+	errFresh := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": 500,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": false
+	}`, freshStarted.Format(time.RFC3339Nano)))
+	if errFresh != nil {
+		t.Fatalf("RecordUsagePayload(fresh 200) error = %v", errFresh)
+	}
+
+	cleared, _ := rt.coreManager.GetByID(auth.ID)
+	if st := cleared.ModelStates["gpt-6-luna"]; st == nil || st.Unavailable || !st.NextRetryAfter.IsZero() {
+		t.Fatalf("fresh 200 did not clear cooldown: %#v", st)
+	}
+}

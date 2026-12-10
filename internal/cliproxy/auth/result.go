@@ -45,6 +45,10 @@ type Result struct {
 	RetryAfter        *time.Duration
 	ResetAt           *time.Time
 	AccessTokenSHA256 string
+	// StartedAt is the request start time of the usage result, when known.
+	// A success that started at or before an active cooldown's observation time
+	// was already in flight when the failure happened and must not clear it.
+	StartedAt time.Time
 	// ObservedAt is the event time of the usage result. Non-zero values fence
 	// replayed or out-of-order deliveries against the model state.
 	ObservedAt time.Time
@@ -127,7 +131,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		disableCooling = false
 	}
 	m.recordResultRequestStatsLocked(auth, result, now)
-	if result.RequestScoped() || resultObservationStale(auth, result, publishedModelStateKey(auth, resultModel)) {
+	modelStateKey := publishedModelStateKey(auth, resultModel)
+	if result.RequestScoped() ||
+		resultObservationStale(auth, result, modelStateKey) ||
+		successPredatesActiveCooldown(auth, result, modelStateKey, now) {
 		// Count the request failure without publishing a stale credential snapshot
 		// or adopting shared availability state through the status-based paths.
 		// The local model state never runs ahead of the persisted one, so a
@@ -262,7 +269,9 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	if isTokenVersionFencedResult(result) && AuthIsNewerThanObserved(auth, result.AccessTokenSHA256) {
 		return transition
 	}
-	if result.RequestScoped() || resultObservationStale(auth, result, resultModel) {
+	if result.RequestScoped() ||
+		resultObservationStale(auth, result, resultModel) ||
+		successPredatesActiveCooldown(auth, result, resultModel, now) {
 		return transition
 	}
 	preserveRefreshAcquisition := RefreshBlocksDispatch(auth)
@@ -452,6 +461,36 @@ func resultObservationStale(auth *Auth, result Result, resultModel string) bool 
 	}
 	state := auth.ModelStates[resultModel]
 	return state != nil && !state.LastObservedAt.IsZero() && !result.ObservedAt.After(state.LastObservedAt)
+}
+
+// modelStateHasActiveCooldown reports whether the model state currently
+// enforces an unexpired cooldown or quota recovery window.
+func modelStateHasActiveCooldown(state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if state.Unavailable && !state.NextRetryAfter.IsZero() && state.NextRetryAfter.After(now) {
+		return true
+	}
+	if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+		return true
+	}
+	return false
+}
+
+// successPredatesActiveCooldown reports whether a successful execution started
+// at or before the failure that established an active cooldown on the model.
+// An already-in-flight request finishing with 200 OK proves upstream accepted
+// it before the failure occurred, not that the cooldown has recovered.
+func successPredatesActiveCooldown(auth *Auth, result Result, resultModel string, now time.Time) bool {
+	if auth == nil || !result.Success || result.StartedAt.IsZero() {
+		return false
+	}
+	state := auth.ModelStates[resultModel]
+	if state == nil || state.LastObservedAt.IsZero() || !modelStateHasActiveCooldown(state, now) {
+		return false
+	}
+	return !result.StartedAt.After(state.LastObservedAt)
 }
 
 // markModelObserved advances the model's observation fence to the result event time.

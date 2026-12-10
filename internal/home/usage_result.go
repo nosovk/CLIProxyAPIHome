@@ -76,7 +76,7 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 		}
 	}
 
-	observedAt, valid := usagePayloadObservedAt(payload, time.Now())
+	startedAt, observedAt, valid := usagePayloadTiming(payload, time.Now())
 	if !valid {
 		// Acknowledge malformed timing without applying scheduler feedback, rather
 		// than poisoning the fence or turning timing errors into ingestion retries.
@@ -91,6 +91,7 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	}
 	result := coreauth.NewUsageResultWithCode(authIndex, provider, model, statusCode, body, failCode)
 	result.AccessTokenSHA256 = strings.TrimSpace(gjson.Get(payload, "access_token_sha256").String())
+	result.StartedAt = startedAt
 	result.ObservedAt = observedAt
 	result.RequestStatsEventID = strings.TrimSpace(gjson.Get(payload, "execution_id").String())
 	result.SkipRequestStats = skipRequestStats
@@ -139,25 +140,33 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 // are never clamped to delivery time, so their identity stays stable on redelivery.
 // Legacy payloads without a timestamp remain untimed.
 func usagePayloadObservedAt(payload string, now time.Time) (time.Time, bool) {
+	_, completed, valid := usagePayloadTiming(payload, now)
+	return completed, valid
+}
+
+// usagePayloadTiming validates and returns the request start and completion times
+// in UTC. Legacy payloads without a timestamp return zero times with valid=true.
+func usagePayloadTiming(payload string, now time.Time) (time.Time, time.Time, bool) {
 	raw := strings.TrimSpace(gjson.Get(payload, "timestamp").String())
 	if raw == "" {
-		return time.Time{}, true
+		return time.Time{}, time.Time{}, true
 	}
 	started, errParse := time.Parse(time.RFC3339Nano, raw)
 	if errParse != nil {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
 	var latencyMS int64
 	if latency := gjson.Get(payload, "latency_ms"); latency.Exists() {
 		var errLatency error
 		latencyMS, errLatency = strconv.ParseInt(latency.String(), 10, 64)
 		if errLatency != nil || latencyMS < 0 || latencyMS > int64(1<<63-1)/int64(time.Millisecond) {
-			return time.Time{}, false
+			return time.Time{}, time.Time{}, false
 		}
 	}
-	completed := started.Add(time.Duration(latencyMS) * time.Millisecond).UTC()
+	startedUTC := started.UTC()
+	completed := startedUTC.Add(time.Duration(latencyMS) * time.Millisecond)
 	if completed.After(now.Add(usageFeedbackMaxClockSkew)) {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
-	return completed, true
+	return startedUTC, completed, true
 }
