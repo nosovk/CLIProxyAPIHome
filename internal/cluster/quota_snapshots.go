@@ -310,7 +310,11 @@ func (r *Repository) UpsertQuotaSnapshot(ctx context.Context, input QuotaSnapsho
 	if errDB != nil {
 		return false, errDB
 	}
-	return upsertQuotaSnapshotDB(ctx, db, input)
+	updated, errUpsert := upsertQuotaSnapshotDB(ctx, db, input)
+	if errUpsert == nil && updated {
+		r.InvalidateQuotaResetCache()
+	}
+	return updated, errUpsert
 }
 
 func upsertQuotaSnapshotDB(ctx context.Context, db *gorm.DB, input QuotaSnapshotWrite) (bool, error) {

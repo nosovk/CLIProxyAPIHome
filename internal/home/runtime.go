@@ -70,6 +70,7 @@ type Runtime struct {
 
 	clusterAdapter       ClusterAdapter
 	sessionAffinityStore coreauth.SessionAffinityStore
+	quotaResetProvider   coreauth.QuotaResetProvider
 	concurrencyAdmitter  ConcurrencyAdmitter
 	clusterRefresh       func(context.Context, string, string) ([]byte, error)
 	originalStore        coreauth.Store
@@ -318,11 +319,17 @@ func (r *Runtime) SetClusterAdapter(adapter ClusterAdapter) {
 	}
 	r.clusterAdapter = adapter
 	r.sessionAffinityStore = nil
+	r.quotaResetProvider = nil
 	if adapter != nil && adapter.Enabled() {
 		if provider, ok := adapter.(interface {
 			SessionAffinityStore() coreauth.SessionAffinityStore
 		}); ok {
 			r.sessionAffinityStore = provider.SessionAffinityStore()
+		}
+		if provider, ok := adapter.(interface {
+			QuotaResetProvider() coreauth.QuotaResetProvider
+		}); ok {
+			r.quotaResetProvider = provider.QuotaResetProvider()
 		}
 	}
 	if admitter, ok := adapter.(ConcurrencyAdmitter); ok {
@@ -341,7 +348,7 @@ func (r *Runtime) SetClusterAdapter(adapter ClusterAdapter) {
 			r.coreManager.SetFullAuthResolver(nil)
 			r.coreManager.SetStore(r.originalStore)
 		}
-		r.coreManager.SetSelector(selectorFromConfig(r.Config(), r.sessionAffinityStore))
+		r.coreManager.SetSelector(selectorFromConfigWithQuota(r.Config(), r.sessionAffinityStore, r.quotaResetProvider))
 	}
 }
 

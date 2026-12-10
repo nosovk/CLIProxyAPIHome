@@ -1507,7 +1507,11 @@ func isBuiltInSelector(selector Selector) bool {
 
 // selectionArgForSelector returns a selection arg for selector.
 func selectionArgForSelector(selector Selector, routeModel string) string {
-	if _, weighted := selector.(*WeightedRoundRobinSelector); weighted || isBuiltInSelector(selector) {
+	switch selector.(type) {
+	case *WeightedRoundRobinSelector, *EarliestResetSelector:
+		return ""
+	}
+	if isBuiltInSelector(selector) {
 		return ""
 	}
 	return routeModel
