@@ -33,6 +33,7 @@ func TestCoordinatorSurvivesTransientSQLiteLock(t *testing.T) {
 		t.Fatal(errInitialize)
 	}
 	startCtx, cancelStart := context.WithCancel(ctx)
+	defer cancelStart()
 	startDone := make(chan error, 1)
 	go func() { startDone <- coordinator.Start(startCtx) }()
 	stop := func() error {
@@ -41,7 +42,8 @@ func TestCoordinatorSurvivesTransientSQLiteLock(t *testing.T) {
 	}
 
 	// Another process, such as Litestream, takes the write lock between heartbeats.
-	other, errOther := sql.Open("sqlite", path+"?_pragma=busy_timeout(0)")
+	// Let the test writer wait out an in-progress heartbeat before it takes the lock.
+	other, errOther := sql.Open("sqlite", path+"?_pragma=busy_timeout(1000)")
 	if errOther != nil {
 		t.Fatal(errOther)
 	}
