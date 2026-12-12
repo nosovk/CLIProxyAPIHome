@@ -1544,6 +1544,9 @@ func isDispatchRetryRoundCooldown(auth *Auth, model string, now time.Time) bool 
 	if state == nil {
 		state = auth.ModelStates[canonicalModelKey(model)]
 	}
+	if state != nil && state.ProbeUntil.After(now) {
+		return true
+	}
 	if state == nil || !state.Unavailable || state.NextRetryAfter.IsZero() || !state.NextRetryAfter.After(now) {
 		return false
 	}
@@ -1779,11 +1782,19 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			if !okCandidate || !requestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
 				continue
 			}
+			var selectionID string
+			if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity, &selectionID); errProbe != nil {
+				return nil, errProbe
+			} else if !okProbe {
+				continue
+			}
+			selectionReturned = true
 			upstream := strings.TrimSpace(fullCandidate.upstreamModel)
 			if upstream == "" {
 				upstream = routeModel
 			}
 			return &DispatchDecision{
+				SelectionID:   selectionID,
 				Auth:          fullAuth.Clone(),
 				Provider:      fullProviderKey,
 				UpstreamModel: upstream,
@@ -2013,12 +2024,17 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		if !okCandidate || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
 			continue
 		}
+		selectionID, _ := opts.Metadata["selection_id"].(string)
+		if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity, &selectionID); errProbe != nil {
+			return nil, errProbe
+		} else if !okProbe {
+			continue
+		}
 		upstream := strings.TrimSpace(fullCandidate.upstreamModel)
 		if upstream == "" {
 			upstream = routeModel
 		}
 		selectionReturned = true
-		selectionID, _ := opts.Metadata["selection_id"].(string)
 		return &DispatchDecision{
 			SelectionID:   selectionID,
 			Auth:          fullAuth.Clone(),
@@ -2204,10 +2220,13 @@ func (m *Manager) resolveFullDispatchAuth(ctx context.Context, auth *Auth) (*Aut
 	}
 	m.mu.RLock()
 	resolver := m.fullResolver
-	m.mu.RUnlock()
 	if resolver == nil {
-		return auth, true, nil
+		// Concurrent recovery probes can change ModelStates after selection.
+		snapshot := auth.Clone()
+		m.mu.RUnlock()
+		return snapshot, true, nil
 	}
+	m.mu.RUnlock()
 
 	uuid := strings.TrimSpace(auth.ID)
 	if uuid == "" {

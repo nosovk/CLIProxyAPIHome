@@ -326,7 +326,7 @@ func hasDisabledCooldownState(auth *Auth) bool {
 			}
 			continue
 		}
-		if state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero() {
+		if state.OverloadLevel > 0 || state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero() {
 			return true
 		}
 		if state.Status == StatusDisabled {
@@ -413,6 +413,11 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status == StatusDisabled || isForceCooldownResultError(state.LastError) {
 			continue
+		}
+		if state.OverloadLevel > 0 {
+			state.OverloadLevel = 0
+			state.clearProbe()
+			changed = true
 		}
 		status := statusCodeFromResult(state.LastError)
 		legacyRequestError := status == 0 && !state.Quota.Exceeded

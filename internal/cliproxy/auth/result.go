@@ -55,6 +55,8 @@ type Result struct {
 	// RequestStatsEventID identifies a completed execution independently of usage
 	// persistence. Identified replays count only if this manager has not counted it.
 	RequestStatsEventID string
+	// SelectionID echoes the Home dispatch decision, independent of worker clocks.
+	SelectionID string
 	// SkipRequestStats suppresses statistics for legacy replays without an event ID.
 	SkipRequestStats bool
 }
@@ -141,6 +143,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		// locally fenced result is also fenced in the database.
 		m.mu.Unlock()
 		unlockUpdate()
+		// Even a fenced result completes its own probe. The receiving node
+		// may not have observed the reservation yet, so check the stored ID.
+		if result.SelectionID != "" {
+			return m.releaseOverloadProbe(ctx, resultAuthID, resultModel, result.SelectionID, time.Time{})
+		}
 		return nil
 	}
 	migratedModelState := migratePublishedModelState(auth, resultModel)
@@ -247,6 +254,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		}
 	}
 	resultStatus := statusCodeFromResult(result.Error)
+	if authSnapshot != nil && isCodexOverload(result) {
+		if s := authSnapshot.ModelStates[resultModel]; s != nil && s.OverloadLevel > 0 {
+			log.WithField("model", resultModel).Infof("Codex overload level=%d retry_ms=%d", s.OverloadLevel, s.NextRetryAfter.Sub(now).Milliseconds())
+		}
+	}
 	if resultStatus == http.StatusTooManyRequests || isRequestErrorCooldownStatus(resultStatus) || isForceCooldownResultError(result.Error) {
 		m.reconcileCoveredCooldownAfterResult(ctx, resultAuthID)
 		return nil
@@ -264,6 +276,13 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) markResultTransition {
 	transition := markResultTransition{}
 	if auth == nil {
+		return transition
+	}
+	if s := auth.ModelStates[resultModel]; s.ownsProbe(result.SelectionID) {
+		// Clear after computing the episode, including authoritative fence exits.
+		defer s.clearProbe()
+	} else if result.Success && s != nil && !s.ProbeUntil.IsZero() {
+		// Only the authoritative owner can demonstrate recovery.
 		return transition
 	}
 	if isTokenVersionFencedResult(result) && AuthIsNewerThanObserved(auth, result.AccessTokenSHA256) {
@@ -328,10 +347,14 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 		return transition
 	}
 
+	state := ensureModelState(auth, resultModel)
+	if disableCooling {
+		state.clearProbe()
+		state.OverloadLevel = 0
+	}
 	if isStreamTruncatedResultError(result.Error) {
 		// A truncated accepted stream already submitted its generation
 		// upstream; record the failure without cooling the credential/model.
-		state := ensureModelState(auth, resultModel)
 		markModelObserved(state, result)
 		state.Status = StatusError
 		state.UpdatedAt = now
@@ -344,7 +367,6 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 		auth.UpdatedAt = now
 		return transition
 	}
-	state := ensureModelState(auth, resultModel)
 	markModelObserved(state, result)
 	escalateCredential := !disableCooling && isGenericCodex429Result(result) && recordGenericCodex429(auth, resultModel, now)
 	state.Unavailable = true
@@ -413,7 +435,7 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 			if disableCooling {
 				state.NextRetryAfter = time.Time{}
 			} else {
-				state.NextRetryAfter = transientCooldownAfterFailure(state.NextRetryAfter, now, result)
+				state.applyTransientFailure(now, result)
 			}
 		default:
 			state.NextRetryAfter = time.Time{}
@@ -507,17 +529,23 @@ func markModelObserved(state *ModelState, result Result) {
 // the persisted auth through the store's StateMutator so the transition stays
 // atomic across Home nodes. Unauthorized transitions must preserve credentials
 // that may be refreshed concurrently, while quota (429) and clearing successes
-// need shared availability state. Other failures stay on the local path.
+// need shared availability state, as do Codex overloads and recovery probes.
 // Clean successes stay database-free; in-window quota failures persist only
 // their observation fence so a redelivery cannot reopen an expired window.
 func (m *Manager) resultNeedsGlobalTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) bool {
 	if auth == nil {
 		return false
 	}
+	if strings.HasPrefix(result.SelectionID, "probe:") {
+		return true
+	}
 	if result.Success {
 		return credentialQuotaActive(auth, now) || auth.GenericCodex429 != nil || authHasClearableAvailabilityState(auth, resultModel, now)
 	}
 	statusCode := statusCodeFromResult(result.Error)
+	if isCodexOverload(result) || (auth.ModelStates[resultModel] != nil && auth.ModelStates[resultModel].OverloadLevel > 0) {
+		return true
+	}
 	if statusCode == http.StatusUnauthorized {
 		return true
 	}
@@ -710,7 +738,7 @@ func authHasClearableAvailabilityState(auth *Auth, resultModel string, now time.
 		return false
 	}
 	if state := auth.ModelStates[resultModel]; state != nil {
-		if state.Unavailable || state.Quota.Exceeded || !state.NextRetryAfter.IsZero() || state.Status == StatusError || !state.QuotaResetAt.IsZero() {
+		if state.OverloadLevel > 0 || state.Unavailable || state.Quota.Exceeded || !state.NextRetryAfter.IsZero() || state.Status == StatusError || !state.QuotaResetAt.IsZero() {
 			return true
 		}
 	}
@@ -741,6 +769,8 @@ type availabilityFingerprintValue struct {
 	modelStatus     Status
 	modelUnavail    bool
 	modelRetryUnix  int64
+	overloadLevel   int
+	probeUntil      time.Time
 	modelResetUnix  int64
 	modelObservedAt time.Time
 	modelQuota      quotaFingerprint
@@ -788,6 +818,8 @@ func availabilityFingerprint(auth *Auth, resultModel string) availabilityFingerp
 			fp.modelStatus = state.Status
 			fp.modelUnavail = state.Unavailable
 			fp.modelRetryUnix = fingerprintUnix(state.NextRetryAfter)
+			fp.overloadLevel = state.OverloadLevel
+			fp.probeUntil = state.ProbeUntil
 			fp.modelResetUnix = fingerprintUnix(state.QuotaResetAt)
 			fp.modelObservedAt = state.LastObservedAt
 			fp.modelQuota = fingerprintQuota(state.Quota)
@@ -1032,6 +1064,8 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.Status = StatusActive
 	state.StatusMessage = ""
 	state.NextRetryAfter = time.Time{}
+	state.OverloadLevel = 0
+	state.clearProbe()
 	state.LastError = nil
 	state.Quota = QuotaState{}
 	state.UpdatedAt = now
@@ -1332,17 +1366,36 @@ func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (
 	return deadline, nextLevel
 }
 
-// transientCooldownAfterFailure returns the recovery deadline for transient
-// upstream failures (408/500/502/503/504), honoring bounded Retry-After hints
-// and never shortening an already-open later cooldown.
-func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, result Result) time.Time {
-	deadline := now.Add(time.Minute)
-	// An explicit Codex capacity error is not quota exhaustion. Keep short
-	// pauses within the worker's 10s retry window, but honor longer hints below.
-	if strings.EqualFold(result.Provider, "codex") && result.Error != nil &&
+func (state *ModelState) applyTransientFailure(now time.Time, result Result) {
+	start := result.StartedAt
+	if start.IsZero() {
+		start = now
+	}
+	// Concurrent failures may extend a provider hint but count as one episode.
+	advance := state.OverloadLevel == 0 || state.ownsProbe(result.SelectionID) ||
+		(state.ProbeUntil.IsZero() && !start.Before(state.NextRetryAfter))
+	state.NextRetryAfter = transientCooldownAfterFailure(state.NextRetryAfter, now, result)
+	if !advance || !isCodexOverload(result) {
+		return
+	}
+	state.OverloadLevel = min(state.OverloadLevel+1, 4)
+	floor := now.Add(time.Duration(state.OverloadLevel-1) * 10 * time.Minute)
+	if floor.After(state.NextRetryAfter) {
+		state.NextRetryAfter = floor
+	}
+}
+
+func isCodexOverload(result Result) bool {
+	return strings.EqualFold(result.Provider, "codex") && result.Error != nil &&
 		(result.Error.HTTPStatus == http.StatusBadGateway || result.Error.HTTPStatus == http.StatusServiceUnavailable) &&
 		(gjson.Get(result.Error.Message, "error.code").String() == "server_is_overloaded" ||
-			gjson.Get(result.Error.Message, "response.error.code").String() == "server_is_overloaded") {
+			gjson.Get(result.Error.Message, "response.error.code").String() == "server_is_overloaded")
+}
+
+// Honor bounded Retry-After hints without shortening an open cooldown.
+func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, result Result) time.Time {
+	deadline := now.Add(time.Minute)
+	if isCodexOverload(result) {
 		deadline = now.Add(10 * time.Second)
 	}
 

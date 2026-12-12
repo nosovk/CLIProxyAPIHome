@@ -19,6 +19,24 @@ func newUsageResultTestRuntime(t *testing.T, auth *coreauth.Auth) *Runtime {
 	return &Runtime{coreManager: manager}
 }
 
+func TestUsageSelectionCompletesOnlyMatchingProbe(t *testing.T) {
+	a := &coreauth.Auth{ID: "usage-probe", Index: "usage-probe", Provider: "codex", Status: coreauth.StatusActive,
+		ModelStates: map[string]*coreauth.ModelState{"sol": {OverloadLevel: 1, ProbeID: "probe:current", ProbeUntil: time.Now().Add(time.Minute)}},
+	}
+	rt := newUsageResultTestRuntime(t, a)
+	t.Cleanup(rt.coreManager.Shutdown)
+	for _, id := range []string{"probe:previous", "probe:current"} {
+		payload := fmt.Sprintf(`{"auth_index":"usage-probe","provider":"codex","model":"sol","selection_id":%q}`, id)
+		if err := rt.RecordUsagePayload(context.Background(), payload); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := rt.coreManager.GetByID(a.ID)
+		if got.ModelStates["sol"].ProbeUntil.IsZero() != (id == "probe:current") {
+			t.Fatalf("unexpected probe state after %s: %+v", id, got.ModelStates["sol"])
+		}
+	}
+}
+
 func TestRecordUsagePayloadUsesModelAsUpstreamKey(t *testing.T) {
 	auth := &coreauth.Auth{
 		ID:       "usage-model-auth",

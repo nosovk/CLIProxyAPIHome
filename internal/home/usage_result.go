@@ -94,6 +94,7 @@ func (r *Runtime) recordUsagePayload(ctx context.Context, payload string, skipRe
 	result.StartedAt = startedAt
 	result.ObservedAt = observedAt
 	result.RequestStatsEventID = strings.TrimSpace(gjson.Get(payload, "execution_id").String())
+	result.SelectionID = strings.TrimSpace(gjson.Get(payload, "selection_id").String())
 	result.SkipRequestStats = skipRequestStats
 	if additionalFusion {
 		result.RequestStatsEventID = ""
