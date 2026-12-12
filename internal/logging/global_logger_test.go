@@ -25,6 +25,20 @@ func TestLogFormatterAddsCLIProxyAPIHomePrefix(t *testing.T) {
 	}
 }
 
+func TestLogFormatterPrintsCooldownSnapshotAndReturnedDelay(t *testing.T) {
+	entry := log.NewEntry(log.StandardLogger()).WithFields(log.Fields{
+		"available": 1, "cooling": 2, "retry_after_ms": 30000, "summary_retry_after_ms": 0,
+	})
+	entry.Message = "dispatch model_cooldown"
+	raw, errFormat := (&LogFormatter{}).Format(entry)
+	if errFormat != nil {
+		t.Fatal(errFormat)
+	}
+	if !strings.Contains(string(raw), "available=1 cooling=2 retry_after_ms=30000 summary_retry_after_ms=0") {
+		t.Fatalf("missing cooldown diagnostics: %s", raw)
+	}
+}
+
 func TestLogFormatterPrintsPluginFields(t *testing.T) {
 	entry := log.NewEntry(log.StandardLogger())
 	entry.Time = time.Date(2026, 6, 25, 21, 21, 2, 0, time.Local)

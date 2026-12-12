@@ -2180,12 +2180,19 @@ func (m *Manager) finalizeDispatchUnavailableError(ctx context.Context, errDispa
 		cooldownErr.requestRetry = summary.requestRetry
 		cooldownErr.hasRequestRetry = true
 	}
-	logEntryWithRequestID(ctx).WithFields(log.Fields{
+	fields := log.Fields{
 		"model":          routeModel,
 		"available":      summary.total - summary.cooldownCount,
 		"cooling":        summary.cooldownCount,
 		"retry_after_ms": cooldownErr.resetIn.Milliseconds(),
-	}).Info("dispatch model_cooldown")
+	}
+	// The pool can change between the failed pick and the availability scan.
+	if summary.total > summary.cooldownCount {
+		fields["summary_retry_after_ms"] = 0
+	} else if !summary.earliest.IsZero() {
+		fields["summary_retry_after_ms"] = max(0, summary.earliest.Sub(summary.now).Milliseconds())
+	}
+	logEntryWithRequestID(ctx).WithFields(fields).Info("dispatch model_cooldown")
 	return errDispatch
 }
 
