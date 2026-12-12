@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -13,7 +14,7 @@ const overloadProbeTTL = 5 * time.Minute
 
 // reserveOverloadProbe fences concurrent picks after selection, before handing
 // out credentials. Healthy models never enter the database transaction.
-func (m *Manager) reserveOverloadProbe(ctx context.Context, candidate dispatchCandidate, selection *SessionAffinitySelection) (bool, error) {
+func (m *Manager) reserveOverloadProbe(ctx context.Context, candidate dispatchCandidate, selection *SessionAffinitySelection, selectionID *string) (bool, error) {
 	auth := candidate.availabilityAuth
 	model := candidate.upstreamKey
 	state := auth.ModelStates[publishedModelStateKey(auth, model)]
@@ -21,6 +22,11 @@ func (m *Manager) reserveOverloadProbe(ctx context.Context, candidate dispatchCa
 		return true, nil
 	}
 	id := auth.ID
+	// Preserve plugin-issued selection IDs; built-in picks need an ID only for probes.
+	owner := *selectionID
+	if owner == "" {
+		owner = "probe:" + uuid.NewString()
+	}
 	var until time.Time
 	allowed := false
 	err := m.mutateOverloadProbe(ctx, id, model, func(current *Auth, s *ModelState) StateMutation {
@@ -34,31 +40,56 @@ func (m *Manager) reserveOverloadProbe(ctx context.Context, candidate dispatchCa
 		}
 		until = now.Add(overloadProbeTTL)
 		s.ProbeUntil = until
+		s.ProbeID = owner
 		return StateMutationChanged
 	})
 	if err != nil || !allowed {
 		return false, err
 	}
-	if !until.IsZero() && selection != nil {
+	if until.IsZero() {
+		return true, nil
+	}
+	*selectionID = owner
+	if selection != nil {
 		// Admission can fail after selection. Never release a replacement lease.
 		selection.releaseProbe = func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
-			errRelease := m.releaseOverloadProbe(cleanup, id, model, until)
-			if errRelease != nil {
-				log.WithError(errRelease).Warn("failed to release Codex recovery probe")
+			for attempt := 0; ; attempt++ {
+				errRelease := m.releaseOverloadProbe(cleanup, id, model, owner, until)
+				if errRelease == nil {
+					return
+				}
+				if attempt == 2 || cleanup.Err() != nil {
+					log.WithError(errRelease).Warn("failed to release Codex recovery probe")
+					return
+				}
+				select {
+				case <-cleanup.Done():
+					return
+				case <-time.After(25 * time.Millisecond << attempt):
+				}
 			}
 		}
 	}
 	return true, nil
 }
 
-func (m *Manager) releaseOverloadProbe(ctx context.Context, id, model string, until time.Time) error {
+func (s *ModelState) ownsProbe(selectionID string) bool {
+	return s != nil && selectionID != "" && s.ProbeID == selectionID && !s.ProbeUntil.IsZero()
+}
+
+func (s *ModelState) clearProbe() {
+	s.ProbeID = ""
+	s.ProbeUntil = time.Time{}
+}
+
+func (m *Manager) releaseOverloadProbe(ctx context.Context, id, model, owner string, until time.Time) error {
 	return m.mutateOverloadProbe(ctx, id, model, func(_ *Auth, s *ModelState) StateMutation {
-		if s == nil || !s.ProbeUntil.Equal(until) {
+		if !s.ownsProbe(owner) || (!until.IsZero() && !s.ProbeUntil.Equal(until)) {
 			return StateMutationUnchanged
 		}
-		s.ProbeUntil = time.Time{}
+		s.clearProbe()
 		return StateMutationChanged
 	})
 }

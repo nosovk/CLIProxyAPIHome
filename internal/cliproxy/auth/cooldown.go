@@ -416,7 +416,7 @@ func clearDisabledCooldownState(auth *Auth, now time.Time) bool {
 		}
 		if state.OverloadLevel > 0 {
 			state.OverloadLevel = 0
-			state.ProbeUntil = time.Time{}
+			state.clearProbe()
 			changed = true
 		}
 		status := statusCodeFromResult(state.LastError)

@@ -55,6 +55,8 @@ type Result struct {
 	// RequestStatsEventID identifies a completed execution independently of usage
 	// persistence. Identified replays count only if this manager has not counted it.
 	RequestStatsEventID string
+	// SelectionID echoes the Home dispatch decision, independent of worker clocks.
+	SelectionID string
 	// SkipRequestStats suppresses statistics for legacy replays without an event ID.
 	SkipRequestStats bool
 }
@@ -139,14 +141,12 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		// or adopting shared availability state through the status-based paths.
 		// The local model state never runs ahead of the persisted one, so a
 		// locally fenced result is also fenced in the database.
-		var release time.Time
-		if s := auth.ModelStates[modelStateKey]; s != nil && result.RequestScoped() && !s.ProbeUntil.IsZero() && !result.StartedAt.IsZero() && !s.predatesProbe(result) {
-			release = s.ProbeUntil
-		}
 		m.mu.Unlock()
 		unlockUpdate()
-		if !release.IsZero() {
-			return m.releaseOverloadProbe(ctx, resultAuthID, resultModel, release)
+		// Even a fenced result completes its own probe. The receiving node
+		// may not have observed the reservation yet, so check the stored ID.
+		if result.SelectionID != "" {
+			return m.releaseOverloadProbe(ctx, resultAuthID, resultModel, result.SelectionID, time.Time{})
 		}
 		return nil
 	}
@@ -278,6 +278,13 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	if auth == nil {
 		return transition
 	}
+	if s := auth.ModelStates[resultModel]; s.ownsProbe(result.SelectionID) {
+		// Clear after computing the episode, including authoritative fence exits.
+		defer s.clearProbe()
+	} else if result.Success && s != nil && !s.ProbeUntil.IsZero() {
+		// Only the authoritative owner can demonstrate recovery.
+		return transition
+	}
 	if isTokenVersionFencedResult(result) && AuthIsNewerThanObserved(auth, result.AccessTokenSHA256) {
 		return transition
 	}
@@ -341,10 +348,8 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	}
 
 	state := ensureModelState(auth, resultModel)
-	if disableCooling || !state.predatesProbe(result) {
-		state.ProbeUntil = time.Time{}
-	}
 	if disableCooling {
+		state.clearProbe()
 		state.OverloadLevel = 0
 	}
 	if isStreamTruncatedResultError(result.Error) {
@@ -504,9 +509,6 @@ func successPredatesActiveCooldown(auth *Auth, result Result, resultModel string
 		return false
 	}
 	state := auth.ModelStates[resultModel]
-	if state != nil && state.predatesProbe(result) {
-		return true
-	}
 	if state == nil || state.LastObservedAt.IsZero() || !modelStateHasActiveCooldown(state, now) {
 		return false
 	}
@@ -533,6 +535,9 @@ func markModelObserved(state *ModelState, result Result) {
 func (m *Manager) resultNeedsGlobalTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) bool {
 	if auth == nil {
 		return false
+	}
+	if strings.HasPrefix(result.SelectionID, "probe:") {
+		return true
 	}
 	if result.Success {
 		return credentialQuotaActive(auth, now) || auth.GenericCodex429 != nil || authHasClearableAvailabilityState(auth, resultModel, now)
@@ -1060,7 +1065,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.StatusMessage = ""
 	state.NextRetryAfter = time.Time{}
 	state.OverloadLevel = 0
-	state.ProbeUntil = time.Time{}
+	state.clearProbe()
 	state.LastError = nil
 	state.Quota = QuotaState{}
 	state.UpdatedAt = now
@@ -1361,17 +1366,14 @@ func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (
 	return deadline, nextLevel
 }
 
-func (state *ModelState) predatesProbe(result Result) bool {
-	return !state.ProbeUntil.IsZero() && !result.StartedAt.IsZero() && result.StartedAt.Before(state.ProbeUntil.Add(-overloadProbeTTL))
-}
-
 func (state *ModelState) applyTransientFailure(now time.Time, result Result) {
 	start := result.StartedAt
 	if start.IsZero() {
 		start = now
 	}
 	// Concurrent failures may extend a provider hint but count as one episode.
-	advance := state.OverloadLevel == 0 || (!state.predatesProbe(result) && !start.Before(state.NextRetryAfter))
+	advance := state.OverloadLevel == 0 || state.ownsProbe(result.SelectionID) ||
+		(state.ProbeUntil.IsZero() && !start.Before(state.NextRetryAfter))
 	state.NextRetryAfter = transientCooldownAfterFailure(state.NextRetryAfter, now, result)
 	if !advance || !isCodexOverload(result) {
 		return

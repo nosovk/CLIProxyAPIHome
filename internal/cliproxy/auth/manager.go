@@ -1782,7 +1782,8 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			if !okCandidate || !requestRetryRoundAllowed(fullAuth, retryRound, defaultRequestRetry) || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
 				continue
 			}
-			if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity); errProbe != nil {
+			var selectionID string
+			if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity, &selectionID); errProbe != nil {
 				return nil, errProbe
 			} else if !okProbe {
 				continue
@@ -1793,6 +1794,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				upstream = routeModel
 			}
 			return &DispatchDecision{
+				SelectionID:   selectionID,
 				Auth:          fullAuth.Clone(),
 				Provider:      fullProviderKey,
 				UpstreamModel: upstream,
@@ -2022,7 +2024,8 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		if !okCandidate || concurrencyCandidateExcluded(opts, fullAuth.ID, fullCandidate.upstreamKey) {
 			continue
 		}
-		if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity); errProbe != nil {
+		selectionID, _ := opts.Metadata["selection_id"].(string)
+		if okProbe, errProbe := m.reserveOverloadProbe(ctx, fullCandidate, opts.SessionAffinity, &selectionID); errProbe != nil {
 			return nil, errProbe
 		} else if !okProbe {
 			continue
@@ -2032,7 +2035,6 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 			upstream = routeModel
 		}
 		selectionReturned = true
-		selectionID, _ := opts.Metadata["selection_id"].(string)
 		return &DispatchDecision{
 			SelectionID:   selectionID,
 			Auth:          fullAuth.Clone(),

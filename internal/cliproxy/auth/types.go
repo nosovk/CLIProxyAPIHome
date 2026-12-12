@@ -182,6 +182,7 @@ type ModelState struct {
 	// Codex overload episodes and the lease for one recovery request.
 	OverloadLevel int       `json:"overload_level,omitempty"`
 	ProbeUntil    time.Time `json:"overload_probe_until,omitzero"`
+	ProbeID       string    `json:"overload_probe_id,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
 	// UpdatedAt tracks the last update timestamp for this model state.

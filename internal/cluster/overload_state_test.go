@@ -14,7 +14,7 @@ func TestCodexOverloadAcrossHomeNodes(t *testing.T) {
 	const id = "overload-shared"
 	now := time.Now().UTC()
 	seed := &coreauth.Auth{ID: id, Index: id, Provider: "codex", Status: coreauth.StatusActive,
-		ModelStates: map[string]*coreauth.ModelState{"sol": {Status: coreauth.StatusError, OverloadLevel: 1, ProbeUntil: now.Add(4 * time.Minute)}},
+		ModelStates: map[string]*coreauth.ModelState{"sol": {Status: coreauth.StatusError, OverloadLevel: 1, ProbeID: "probe:test", ProbeUntil: now.Add(5 * time.Minute), NextRetryAfter: now.Add(-time.Millisecond)}},
 	}
 	if _, err := repo.UpsertAuth(ctx, seed, "register"); err != nil {
 		t.Fatal(err)
@@ -22,6 +22,7 @@ func TestCodexOverloadAcrossHomeNodes(t *testing.T) {
 	a, b := newQuotaTestNode(t, repo, id), newQuotaTestNode(t, repo, id)
 	result := coreauth.NewUsageResult(id, "codex", "sol", 503, `{"error":{"code":"server_is_overloaded"}}`)
 	result.StartedAt, result.ObservedAt = now.Add(-time.Second), now
+	result.SelectionID = "probe:test"
 	if err := a.MarkResult(ctx, result); err != nil {
 		t.Fatal(err)
 	}
