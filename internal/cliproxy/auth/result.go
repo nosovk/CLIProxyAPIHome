@@ -21,17 +21,17 @@ import (
 )
 
 const (
-	quotaBackoffBase            = time.Second
-	quotaBackoffMax             = 30 * time.Minute
-	unauthorizedRetryBackoff    = time.Minute
-	quotaScopeModel             = "model"
-	quotaScopeCredential        = "credential"
-	quotaReasonCredential       = "credential_quota"
+	quotaBackoffBase              = time.Second
+	quotaBackoffMax               = 30 * time.Minute
+	unauthorizedRetryBackoff      = time.Minute
+	quotaScopeModel               = "model"
+	quotaScopeCredential          = "credential"
+	quotaReasonCredential         = "credential_quota"
 	providerQuotaHintMaxHorizon   = 60 * 24 * time.Hour
 	transientRetryAfterMaxHorizon = time.Hour
 	genericCodex429Window         = 5 * time.Minute
-	genericCodex429Cooldown     = 5 * time.Minute
-	genericCodex429ModelLimit   = 2
+	genericCodex429Cooldown       = 5 * time.Minute
+	genericCodex429ModelLimit     = 2
 )
 
 // Result captures an upstream execution result reported by a downstream CPA node.
@@ -1334,10 +1334,17 @@ func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (
 
 // transientCooldownAfterFailure returns the recovery deadline for transient
 // upstream failures (408/500/502/503/504), honoring bounded Retry-After hints
-// (for example Codex server_is_overloaded headers) while keeping the 1-minute
-// baseline floor and never shortening an already-open later cooldown.
+// and never shortening an already-open later cooldown.
 func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, result Result) time.Time {
 	deadline := now.Add(time.Minute)
+	// An explicit Codex capacity error is not quota exhaustion. Keep short
+	// pauses within the worker's 10s retry window, but honor longer hints below.
+	if strings.EqualFold(result.Provider, "codex") && result.Error != nil &&
+		(result.Error.HTTPStatus == http.StatusBadGateway || result.Error.HTTPStatus == http.StatusServiceUnavailable) &&
+		(gjson.Get(result.Error.Message, "error.code").String() == "server_is_overloaded" ||
+			gjson.Get(result.Error.Message, "response.error.code").String() == "server_is_overloaded") {
+		deadline = now.Add(10 * time.Second)
+	}
 
 	hintAnchor := now
 	if !result.ObservedAt.IsZero() && result.ObservedAt.Before(now) {
