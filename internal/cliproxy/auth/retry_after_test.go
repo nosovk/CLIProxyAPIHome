@@ -124,6 +124,29 @@ func TestParseUsageRetryHintsOverloadJSONHeaders(t *testing.T) {
 
 func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {
 	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, provider, body string
+		status               int
+		want                 time.Duration
+	}{
+		{"capacity_without_hint", "codex", `{"error":{"code":"server_is_overloaded"}}`, 502, 10 * time.Second},
+		{"nested_short_hint", "codex", `{"response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"3"}}}}`, 503, 10 * time.Second},
+		{"longer_hint", "codex", `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"35"}}}`, 502, 35 * time.Second},
+		{"generic_failure", "codex", `{"error":{"message":"server_is_overloaded"}}`, 502, time.Minute},
+		{"other_provider", "claude", `{"error":{"code":"server_is_overloaded"}}`, 503, time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := NewUsageResult("cred", tc.provider, "model", tc.status, tc.body)
+			got := transientCooldownAfterFailure(time.Time{}, now, res)
+			if got.Sub(now) != tc.want {
+				t.Fatalf("cooldown = %v, want %v", got.Sub(now), tc.want)
+			}
+			later := now.Add(6 * time.Minute)
+			if !transientCooldownAfterFailure(later, now, res).Equal(later) {
+				t.Fatal("shortened an active cooldown")
+			}
+		})
+	}
 
 	t.Run("codex_502_overload_sets_cooldown_from_retry_after", func(t *testing.T) {
 		body := `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"351","retry-after-ms":"351000"},"message":"Our servers are currently overloaded."}}`

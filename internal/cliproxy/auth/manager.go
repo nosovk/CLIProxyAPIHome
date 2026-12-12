@@ -1756,7 +1756,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 		for {
 			auth, providerKey, errPick := m.scheduler.pickMixed(ctx, providers, routeModel, opts, tried)
 			if errPick != nil {
-				return nil, m.finalizeDispatchUnavailableError(errPick, providers, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
+				return nil, m.finalizeDispatchUnavailableError(ctx, errPick, providers, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 			}
 			if auth == nil {
 				return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -1909,7 +1909,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 				}
 			}
 			errUnavailable := dispatchUnavailableError(routeModel, providerForSelector, totalCandidates, cooldownCount, earliest, now)
-			return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
+			return nil, m.finalizeDispatchUnavailableError(ctx, errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, nil, defaultRequestRetry)
 		}
 
 		selectorBaseCtx := context.WithValue(ctx, sessionAffinityRequestedProvidersKey{}, requestedProviders)
@@ -1944,7 +1944,7 @@ func (m *Manager) Dispatch(ctx context.Context, providers []string, requestedMod
 					// weight rules for this pick.
 					opts.positiveWeightOnly = weightedFallback
 					errUnavailable := &Error{Code: "auth_not_found", Message: "no auth available"}
-					return nil, m.finalizeDispatchUnavailableError(errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, pluginExcluded, defaultRequestRetry)
+					return nil, m.finalizeDispatchUnavailableError(ctx, errUnavailable, normalizedProviders, routeModel, opts, excludedAuthIDs, tried, pluginExcluded, defaultRequestRetry)
 				}
 				builtinCandidates = availableAuths
 			}
@@ -2114,7 +2114,7 @@ func (m *Manager) scanDispatchAvailability(providers []string, routeModel string
 	return summary
 }
 
-func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers []string, routeModel string, opts Options, roundExcludedAuthIDs, triedAuthIDs, pluginExcludedAuthIDs map[string]struct{}, defaultRequestRetry int) error {
+func (m *Manager) finalizeDispatchUnavailableError(ctx context.Context, errDispatch error, providers []string, routeModel string, opts Options, roundExcludedAuthIDs, triedAuthIDs, pluginExcludedAuthIDs map[string]struct{}, defaultRequestRetry int) error {
 	if m == nil {
 		return errDispatch
 	}
@@ -2180,6 +2180,19 @@ func (m *Manager) finalizeDispatchUnavailableError(errDispatch error, providers 
 		cooldownErr.requestRetry = summary.requestRetry
 		cooldownErr.hasRequestRetry = true
 	}
+	fields := log.Fields{
+		"model":          routeModel,
+		"available":      summary.total - summary.cooldownCount,
+		"cooling":        summary.cooldownCount,
+		"retry_after_ms": cooldownErr.resetIn.Milliseconds(),
+	}
+	// The pool can change between the failed pick and the availability scan.
+	if summary.total > summary.cooldownCount {
+		fields["summary_retry_after_ms"] = 0
+	} else if !summary.earliest.IsZero() {
+		fields["summary_retry_after_ms"] = max(0, summary.earliest.Sub(summary.now).Milliseconds())
+	}
+	logEntryWithRequestID(ctx).WithFields(fields).Info("dispatch model_cooldown")
 	return errDispatch
 }
 

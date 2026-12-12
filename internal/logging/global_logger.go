@@ -39,6 +39,7 @@ func FormatLogSourcePrefix(source string) string {
 // logFieldOrder defines the display order for common log fields.
 var logFieldOrder = []string{
 	"provider", "model",
+	"available", "cooling", "retry_after_ms", "summary_retry_after_ms",
 	"plugin_id", "plugin_name", "source_id",
 	"version", "active_version", "retired_version", "overwritten",
 	"mode", "budget", "level", "original_mode", "original_value", "min", "max", "clamped_to", "error",
