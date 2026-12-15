@@ -32,6 +32,7 @@ const (
 	genericCodex429Window         = 5 * time.Minute
 	genericCodex429Cooldown       = 5 * time.Minute
 	genericCodex429ModelLimit     = 2
+	codexOverloadCooldown         = 5 * time.Minute
 )
 
 // Result captures an upstream execution result reported by a downstream CPA node.
@@ -1367,42 +1368,40 @@ func quotaCooldownAfterFailure(quota QuotaState, now time.Time, result Result) (
 }
 
 func (state *ModelState) applyTransientFailure(now time.Time, result Result) {
-	start := result.StartedAt
-	if start.IsZero() {
-		start = now
-	}
-	// Concurrent failures may extend a provider hint but count as one episode.
-	advance := state.OverloadLevel == 0 || state.ownsProbe(result.SelectionID) ||
-		(state.ProbeUntil.IsZero() && !start.Before(state.NextRetryAfter))
 	state.NextRetryAfter = transientCooldownAfterFailure(state.NextRetryAfter, now, result)
-	if !advance || !isCodexOverload(result) {
+	if !isCodexOverload(result) {
 		return
 	}
-	state.OverloadLevel = min(state.OverloadLevel+1, 4)
-	floor := now.Add(time.Duration(state.OverloadLevel-1) * 10 * time.Minute)
-	if floor.After(state.NextRetryAfter) {
-		state.NextRetryAfter = floor
+	state.OverloadLevel = 1
+}
+
+func isOverloadError(err *Error) bool {
+	if err == nil || !isTransientOverloadStatus(statusCodeFromResult(err)) {
+		return false
 	}
+	return gjson.Get(err.Message, "error.code").String() == "server_is_overloaded" ||
+		gjson.Get(err.Message, "response.error.code").String() == "server_is_overloaded"
 }
 
 func isCodexOverload(result Result) bool {
-	return strings.EqualFold(result.Provider, "codex") && result.Error != nil &&
-		(result.Error.HTTPStatus == http.StatusBadGateway || result.Error.HTTPStatus == http.StatusServiceUnavailable) &&
-		(gjson.Get(result.Error.Message, "error.code").String() == "server_is_overloaded" ||
-			gjson.Get(result.Error.Message, "response.error.code").String() == "server_is_overloaded")
+	return strings.EqualFold(result.Provider, "codex") && isOverloadError(result.Error)
 }
 
 // Honor bounded Retry-After hints without shortening an open cooldown.
 func transientCooldownAfterFailure(currentNextRetry time.Time, now time.Time, result Result) time.Time {
-	deadline := now.Add(time.Minute)
-	if isCodexOverload(result) {
-		deadline = now.Add(10 * time.Second)
-	}
-
 	hintAnchor := now
 	if !result.ObservedAt.IsZero() && result.ObservedAt.Before(now) {
 		hintAnchor = result.ObservedAt
 	}
+	if isCodexOverload(result) {
+		deadline := hintAnchor.Add(codexOverloadCooldown)
+		if currentNextRetry.After(deadline) && currentNextRetry.Sub(now) <= providerQuotaHintMaxHorizon {
+			deadline = currentNextRetry
+		}
+		return deadline.UTC()
+	}
+
+	deadline := now.Add(time.Minute)
 	if result.RetryAfter != nil && *result.RetryAfter > 0 {
 		delay := *result.RetryAfter
 		if delay > transientRetryAfterMaxHorizon {

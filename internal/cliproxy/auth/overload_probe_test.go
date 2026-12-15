@@ -14,13 +14,13 @@ func TestCodexOverloadEpisodes(t *testing.T) {
 	a := &Auth{ID: "credential", Provider: "codex"}
 	now := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
 	failure := NewUsageResult(a.ID, a.Provider, "sol", 502, `{"error":{"code":"server_is_overloaded"}}`)
-	for i, delay := range []time.Duration{10 * time.Second, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+	for i := range 4 {
 		failure.StartedAt = now.Add(-time.Second)
 		failure.ObservedAt = now
 		m.applyResultTransition(a, failure, "sol", now, false)
 		s := a.ModelStates["sol"]
-		if got := s.NextRetryAfter.Sub(now); got != delay || s.Quota.Exceeded {
-			t.Fatalf("episode %d: cooldown=%v quota=%v", i+1, got, s.Quota)
+		if got := s.NextRetryAfter.Sub(now); got != codexOverloadCooldown || s.OverloadLevel != 1 || s.Quota.Exceeded {
+			t.Fatalf("episode %d: cooldown=%v level=%d quota=%v", i+1, got, s.OverloadLevel, s.Quota)
 		}
 		if i == 0 {
 			parallel := failure
@@ -28,7 +28,7 @@ func TestCodexOverloadEpisodes(t *testing.T) {
 			hint := 6 * time.Minute
 			parallel.RetryAfter = &hint
 			m.applyResultTransition(a, parallel, "sol", parallel.ObservedAt, false)
-			if s.OverloadLevel != 1 || !s.NextRetryAfter.Equal(parallel.ObservedAt.Add(hint)) {
+			if s.OverloadLevel != 1 || !s.NextRetryAfter.Equal(parallel.ObservedAt.Add(codexOverloadCooldown)) {
 				t.Fatalf("concurrent failure: %+v", s)
 			}
 		}
@@ -38,11 +38,11 @@ func TestCodexOverloadEpisodes(t *testing.T) {
 	failure.RetryAfter = &hint
 	failure.StartedAt, failure.ObservedAt = now, now
 	m.applyResultTransition(a, failure, "sol", now, false)
-	if a.ModelStates["sol"].NextRetryAfter.Sub(now) != hint {
-		t.Fatal("shortened provider hint")
+	if got := a.ModelStates["sol"].NextRetryAfter.Sub(now); got != codexOverloadCooldown {
+		t.Fatalf("long hint cooldown = %v, want fixed %v", got, codexOverloadCooldown)
 	}
 	m.applyResultTransition(a, failure, "other", now, false)
-	now = now.Add(hint + time.Second)
+	now = now.Add(codexOverloadCooldown + time.Second)
 	m.applyResultTransition(a, Result{Success: true, StartedAt: now, ObservedAt: now}, "sol", now, false)
 	if a.ModelStates["sol"].OverloadLevel != 0 || a.ModelStates["other"].OverloadLevel != 1 {
 		t.Fatal("reset was not model scoped")

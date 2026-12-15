@@ -1577,6 +1577,81 @@ func TestClearQuotaCooldownDoesNotClearNonQuotaModelError(t *testing.T) {
 	}
 }
 
+func TestClearQuotaCooldownClearsCodexOverloadAndPreservesGenericTransientError(t *testing.T) {
+	now := time.Now().UTC()
+	overloadErr := &Error{
+		Message:    `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"350"}}}`,
+		HTTPStatus: http.StatusBadGateway,
+	}
+	overloadState := &ModelState{
+		Status:         StatusError,
+		StatusMessage:  overloadErr.Message,
+		Unavailable:    true,
+		NextRetryAfter: now.Add(5 * time.Minute),
+		OverloadLevel:  1,
+		ProbeID:        "probe:active",
+		ProbeUntil:     now.Add(5 * time.Minute),
+		LastError:      cloneError(overloadErr),
+		UpdatedAt:      now,
+	}
+	genericRetry := now.Add(time.Minute)
+	genericState := &ModelState{
+		Status:         StatusError,
+		StatusMessage:  "upstream unavailable",
+		Unavailable:    true,
+		NextRetryAfter: genericRetry,
+		LastError:      &Error{Message: "upstream unavailable", HTTPStatus: http.StatusServiceUnavailable},
+		UpdatedAt:      now,
+	}
+	store := &fakeMutatorStore{persisted: &Auth{
+		ID:             "auth-clear-overload",
+		Index:          "auth-clear-overload",
+		Provider:       "codex",
+		Status:         StatusError,
+		StatusMessage:  overloadErr.Message,
+		LastError:      cloneError(overloadErr),
+		Unavailable:    true,
+		NextRetryAfter: overloadState.NextRetryAfter,
+		ModelStates: map[string]*ModelState{
+			"gpt-overload": overloadState,
+			"gpt-generic":  genericState,
+		},
+	}}
+	manager := newHomeNodeManager(t, store, "auth-clear-overload")
+
+	result, errClear := manager.ClearQuotaCooldown(context.Background(), "auth-clear-overload", "")
+	if errClear != nil {
+		t.Fatalf("ClearQuotaCooldown() error = %v", errClear)
+	}
+	if !result.Cleared || !reflect.DeepEqual(result.ClearedModels, []string{"gpt-overload"}) {
+		t.Fatalf("ClearQuotaCooldown() result = %#v, want cleared [gpt-overload]", result)
+	}
+
+	checkCleared := func(label string, auth *Auth) {
+		t.Helper()
+		s := auth.ModelStates["gpt-overload"]
+		if s == nil || s.Status != StatusActive || s.Unavailable || s.OverloadLevel != 0 || !s.ProbeUntil.IsZero() || s.ProbeID != "" || !s.NextRetryAfter.IsZero() || s.LastError != nil {
+			t.Fatalf("%s gpt-overload = %#v, want cleared active state", label, s)
+		}
+		g := auth.ModelStates["gpt-generic"]
+		if g == nil || g.LastError == nil || g.LastError.HTTPStatus != http.StatusServiceUnavailable || !g.NextRetryAfter.Equal(genericRetry) {
+			t.Fatalf("%s gpt-generic = %#v, want generic 503 preserved", label, g)
+		}
+		if auth.LastError == nil || auth.LastError.HTTPStatus != http.StatusServiceUnavailable {
+			t.Fatalf("%s aggregate LastError = %#v, want reconciled to generic 503", label, auth.LastError)
+		}
+	}
+	checkCleared("persisted", store.persistedSnapshot())
+	local, ok := manager.GetByID("auth-clear-overload")
+	if !ok || local == nil {
+		t.Fatal("GetByID() missing local auth")
+	}
+	checkCleared("local", local)
+	if blocked, _, _ := isAuthBlockedForModel(local, "gpt-overload", now); blocked {
+		t.Fatal("local gpt-overload remained blocked after ClearQuotaCooldown")
+	}
+}
+
 func TestModelSuccessPersistsQuotaResetMarkerRemoval(t *testing.T) {
 	const authID = "auth-reset-marker-success"
 	const model = "gpt-a"

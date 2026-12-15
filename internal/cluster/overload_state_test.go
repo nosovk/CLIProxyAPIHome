@@ -35,7 +35,7 @@ func TestCodexOverloadAcrossHomeNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := stored.ModelStates["sol"]
-	if s == nil || s.OverloadLevel != 2 || !s.ProbeUntil.IsZero() || s.NextRetryAfter.Before(now.Add(10*time.Minute)) || s.NextRetryAfter.After(time.Now().Add(10*time.Minute)) || s.Quota.Exceeded {
-		t.Fatalf("expected one shared 10m cooldown: %+v", s)
+	if s == nil || s.OverloadLevel != 1 || !s.ProbeUntil.IsZero() || s.NextRetryAfter.Before(now.Add(5*time.Minute)) || s.NextRetryAfter.After(now.Add(5*time.Minute+2*time.Second)) || s.Quota.Exceeded {
+		t.Fatalf("expected one shared 5m cooldown: %+v", s)
 	}
 }

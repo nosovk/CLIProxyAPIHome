@@ -129,9 +129,9 @@ func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {
 		status               int
 		want                 time.Duration
 	}{
-		{"capacity_without_hint", "codex", `{"error":{"code":"server_is_overloaded"}}`, 502, 10 * time.Second},
-		{"nested_short_hint", "codex", `{"response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"3"}}}}`, 503, 10 * time.Second},
-		{"longer_hint", "codex", `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"35"}}}`, 502, 35 * time.Second},
+		{"capacity_without_hint", "codex", `{"error":{"code":"server_is_overloaded"}}`, 502, codexOverloadCooldown},
+		{"nested_short_hint", "codex", `{"response":{"error":{"code":"server_is_overloaded","headers":{"retry-after":"3"}}}}`, 503, codexOverloadCooldown},
+		{"longer_hint", "codex", `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"35"}}}`, 502, codexOverloadCooldown},
 		{"generic_failure", "codex", `{"error":{"message":"server_is_overloaded"}}`, 502, time.Minute},
 		{"other_provider", "claude", `{"error":{"code":"server_is_overloaded"}}`, 503, time.Minute},
 	} {
@@ -148,7 +148,7 @@ func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {
 		})
 	}
 
-	t.Run("codex_502_overload_sets_cooldown_from_retry_after", func(t *testing.T) {
+	t.Run("codex_502_overload_sets_fixed_cooldown", func(t *testing.T) {
 		body := `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"351","retry-after-ms":"351000"},"message":"Our servers are currently overloaded."}}`
 		res := NewUsageResult("cred-codex", "codex", "gpt-6.2-sol", http.StatusBadGateway, body)
 		res.AuthID = "cred-codex"
@@ -162,7 +162,7 @@ func TestTransient5xxHonorsCodexOverloadRetryAfterAndBounds(t *testing.T) {
 		if state == nil || !state.Unavailable {
 			t.Fatalf("model state = %#v, want unavailable", state)
 		}
-		want := now.Add(351 * time.Second)
+		want := now.Add(codexOverloadCooldown)
 		if !state.NextRetryAfter.Equal(want) {
 			t.Fatalf("NextRetryAfter = %v, want %v", state.NextRetryAfter, want)
 		}

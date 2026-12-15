@@ -632,13 +632,41 @@ func hasLegacyCredentialQuota(auth *Auth) bool {
 		auth.Quota.BackoffLevel != maxBackoffLevel
 }
 
-func clearModelQuotaCooldown(state *ModelState, now time.Time) bool {
-	if state == nil || (!state.Quota.Exceeded && state.Quota.NextRecoverAt.IsZero()) {
+func isTransientOverloadStatus(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable
+}
+
+func modelIsOverloadState(state *ModelState) bool {
+	if state == nil {
 		return false
 	}
-	quotaOwnsAvailability := state.LastError == nil || statusCodeFromResult(state.LastError) == http.StatusTooManyRequests
-	clearModelQuotaState(state, now)
-	if state.Status != StatusDisabled && quotaOwnsAvailability {
+	if state.OverloadLevel <= 0 && state.ProbeUntil.IsZero() {
+		return false
+	}
+	return state.LastError == nil || isTransientOverloadStatus(statusCodeFromResult(state.LastError))
+}
+
+func clearModelQuotaCooldown(state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	hasQuota := state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero()
+	hasOverload := state.OverloadLevel > 0 || !state.ProbeUntil.IsZero()
+	if !hasQuota && !hasOverload {
+		return false
+	}
+	quotaOwnsAvailability := hasQuota && (state.LastError == nil || statusCodeFromResult(state.LastError) == http.StatusTooManyRequests)
+	overloadOwnsAvailability := hasOverload && (state.LastError == nil || isTransientOverloadStatus(statusCodeFromResult(state.LastError)))
+	if hasQuota {
+		clearModelQuotaState(state, now)
+	} else {
+		state.QuotaResetAt = now
+	}
+	if hasOverload {
+		state.OverloadLevel = 0
+		state.clearProbe()
+	}
+	if state.Status != StatusDisabled && (quotaOwnsAvailability || overloadOwnsAvailability) {
 		state.Status = StatusActive
 		state.StatusMessage = ""
 		state.LastError = nil
@@ -679,7 +707,11 @@ func authErrorMirroredByModel(auth *Auth) bool {
 }
 
 func reconcileAuthErrorAfterQuotaClear(auth *Auth) {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.Quota.Exceeded || auth.LastError == nil || statusCodeFromResult(auth.LastError) != http.StatusTooManyRequests {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.Quota.Exceeded || auth.LastError == nil {
+		return
+	}
+	authStatus := statusCodeFromResult(auth.LastError)
+	if authStatus != http.StatusTooManyRequests && !(isOverloadError(auth.LastError) && !authErrorMirroredByModel(auth)) {
 		return
 	}
 	var latest *ModelState
@@ -779,6 +811,9 @@ func modelHasNonQuotaState(state *ModelState) bool {
 	}
 	if state.Status == StatusDisabled {
 		return true
+	}
+	if modelIsOverloadState(state) {
+		return false
 	}
 	if state.LastError != nil {
 		return statusCodeFromResult(state.LastError) != http.StatusTooManyRequests

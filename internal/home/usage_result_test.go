@@ -519,9 +519,9 @@ func TestRecordUsagePayloadInFlight200DoesNotClear502RetryAfterCooldown(t *testi
 	}
 
 	cooled, _ := rt.coreManager.GetByID(auth.ID)
-	wantDeadline := failObserved.Add(338 * time.Second)
+	wantDeadline := failObserved.Add(5 * time.Minute)
 	if st := cooled.ModelStates["gpt-6-luna"]; st == nil || !st.Unavailable || !st.NextRetryAfter.Equal(wantDeadline) {
-		t.Fatalf("expected 338s 502 cooldown until %v, got %#v", wantDeadline, st)
+		t.Fatalf("expected 5m 502 overload cooldown until %v, got %#v", wantDeadline, st)
 	}
 
 	// 2. Earlier-started streaming 200 completes 15s later and must NOT clear cooldown.
