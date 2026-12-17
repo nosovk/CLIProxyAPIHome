@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -340,6 +341,9 @@ func hasDisabledCooldownState(auth *Auth, now time.Time) bool {
 		if state.Status == StatusDisabled {
 			continue
 		}
+		if modelIsOverloadState(state) {
+			return true
+		}
 		if sdk.LegacyRequestCooldown(sdkError(state.LastError), sdkQuota(state.Quota), state.NextRetryAfter) {
 			return true
 		}
@@ -497,7 +501,8 @@ func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCr
 	if legacyClear && !view.Quota.Exceeded && !view.Unavailable && !auth.Disabled && !hasModelError(auth, now) {
 		view.Status, view.StatusMessage, view.LastError = sdk.StatusActive, "", nil
 	}
-	if !reset.Account && len(reset.Models) == 0 && !legacyClear {
+	overloadModels := clearOverloadModelViews(auth, view, models)
+	if !reset.Account && len(reset.Models) == 0 && !legacyClear && len(overloadModels) == 0 {
 		return cooldownClearTransition{}
 	}
 	if preserveHeader {
@@ -506,8 +511,82 @@ func clearQuotaCooldownState(auth *Auth, models []string, now time.Time, clearCr
 	} else {
 		copySDKAvailability(auth, view, now, false)
 	}
+	clearedModels := reset.Models
+	if len(overloadModels) > 0 {
+		for _, key := range overloadModels {
+			if state := auth.ModelStates[key]; state != nil {
+				state.OverloadLevel = 0
+				state.clearProbe()
+				state.QuotaResetAt = now
+			}
+			if !slices.Contains(clearedModels, key) {
+				clearedModels = append(clearedModels, key)
+			}
+		}
+		slices.Sort(clearedModels)
+		if !preserveHeader {
+			updateAggregatedAvailability(auth, now)
+			reconcileAuthErrorAfterOverloadClear(auth)
+		}
+	}
 	auth.UpdatedAt = now
-	return cooldownClearTransition{clearedModels: reset.Models, clearedCredential: reset.Account || legacyClear}
+	return cooldownClearTransition{clearedModels: clearedModels, clearedCredential: reset.Account || legacyClear}
+}
+
+// modelIsOverloadState reports a model cooled down by a Codex overload or
+// holding a recovery probe lease.
+func modelIsOverloadState(state *ModelState) bool {
+	if state == nil || (state.OverloadLevel <= 0 && state.ProbeUntil.IsZero()) {
+		return false
+	}
+	return state.LastError == nil || isTransientOverloadStatus(statusCodeFromResult(state.LastError))
+}
+
+// clearOverloadModelViews releases Codex overload cooldowns in the SDK view.
+// They are transient rather than quota state, so the SDK quota reset keeps
+// them; an operator reset or disabled cooling releases them as well.
+func clearOverloadModelViews(auth *Auth, view *sdk.Auth, models []string) []string {
+	var cleared []string
+	for key, state := range auth.ModelStates {
+		if state == nil || state.Status == StatusDisabled || !modelIsOverloadState(state) || (len(models) > 0 && !slices.Contains(models, key)) {
+			continue
+		}
+		if modelView := view.ModelStates[key]; modelView != nil {
+			modelView.Status, modelView.StatusMessage, modelView.LastError = sdk.StatusActive, "", nil
+			modelView.Unavailable, modelView.NextRetryAfter = false, time.Time{}
+		}
+		cleared = append(cleared, key)
+	}
+	return cleared
+}
+
+// reconcileAuthErrorAfterOverloadClear replaces a credential-level overload
+// diagnostic that no remaining model reports.
+func reconcileAuthErrorAfterOverloadClear(auth *Auth) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.Quota.Exceeded || !isOverloadError(auth.LastError) || authErrorMirroredByModel(auth) {
+		return
+	}
+	var latest *ModelState
+	for _, state := range auth.ModelStates {
+		if state == nil || state.LastError == nil || state.Quota.Exceeded {
+			continue
+		}
+		if latest == nil || state.UpdatedAt.After(latest.UpdatedAt) {
+			latest = state
+		}
+	}
+	if latest == nil {
+		if !auth.Unavailable {
+			auth.Status, auth.StatusMessage, auth.LastError = StatusActive, "", nil
+		}
+		return
+	}
+	auth.Status = latest.Status
+	if auth.Status == StatusActive || auth.Status == StatusDisabled {
+		auth.Status = StatusError
+	}
+	auth.StatusMessage = latest.StatusMessage
+	auth.LastError = cloneError(latest.LastError)
 }
 
 func hasLegacyCredentialQuota(auth *Auth) bool {

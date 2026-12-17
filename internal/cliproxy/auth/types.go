@@ -190,6 +190,10 @@ type ModelState struct {
 	NextRetryAfter time.Time `json:"next_retry_after"`
 	// LastError records the latest error observed for this model.
 	LastError *Error `json:"last_error,omitempty"`
+	// Codex overload episodes and the lease for one recovery request.
+	OverloadLevel int       `json:"overload_level,omitempty"`
+	ProbeUntil    time.Time `json:"overload_probe_until,omitzero"`
+	ProbeID       string    `json:"overload_probe_id,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
 	// UpdatedAt tracks the last update timestamp for this model state.
