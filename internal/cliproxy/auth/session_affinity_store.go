@@ -112,9 +112,10 @@ type SessionAffinityStore interface {
 // SessionAffinitySelection defers binding changes until dispatch is prepared and
 // admitted. Each dispatch attempt owns its selection; selectors must not share it.
 type SessionAffinitySelection struct {
-	Store       SessionAffinityStore
-	Commit      *SessionAffinityCommit
-	reservation *weightedReservation
+	Store        SessionAffinityStore
+	Commit       *SessionAffinityCommit
+	reservation  *weightedReservation
+	releaseProbe func()
 }
 
 // Reset releases any pending reservation before clearing selection metadata.
@@ -134,5 +135,9 @@ func (s *SessionAffinitySelection) Finish(committed bool) {
 	if s != nil {
 		s.reservation.finish(committed)
 		s.reservation = nil
+		if !committed && s.releaseProbe != nil {
+			s.releaseProbe()
+		}
+		s.releaseProbe = nil
 	}
 }

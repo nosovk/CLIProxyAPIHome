@@ -37,6 +37,9 @@ type Result struct {
 	ObservedAt time.Time
 	// StartedAt fences a successful request that was already in flight when another attempt opened a cooldown.
 	StartedAt time.Time
+	// SelectionID echoes the Home dispatch decision, independent of worker clocks.
+	// A recovery probe is owned by the dispatch that reserved it.
+	SelectionID string
 	// RequestStatsEventID identifies a completed execution independently of usage
 	// persistence. Identified replays count only if this manager has not counted it.
 	RequestStatsEventID string
@@ -125,6 +128,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 		// locally fenced result is also fenced in the database.
 		m.mu.Unlock()
 		unlockUpdate()
+		// Even a fenced result completes its own probe. The receiving node
+		// may not have observed the reservation yet, so check the stored ID.
+		if result.SelectionID != "" {
+			return m.releaseOverloadProbe(ctx, resultAuthID, resultModel, result.SelectionID, time.Time{})
+		}
 		return nil
 	}
 	migratedModelState := migratePublishedModelState(auth, resultModel)
@@ -239,9 +247,24 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) error {
 // and reports the derived registry side effects. The auth may be the manager's
 // in-memory copy or a persisted copy loaded by a StateMutator; the function
 // uses the caller's captured cooling policy and does not read manager state.
-func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) markResultTransition {
-	transition := markResultTransition{}
+func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel string, now time.Time, disableCooling bool) (transition markResultTransition) {
 	if auth == nil {
+		return transition
+	}
+	// A recovery probe completes with its owner's result, including fenced
+	// exits. While a probe is leased, only its owner demonstrates recovery.
+	probeModel := publishedModelStateKey(auth, resultModel)
+	overloadBefore := overloadProbeFingerprintOf(auth, probeModel)
+	ignoreResult, finishProbe := beginOverloadResult(auth, result, probeModel)
+	defer func() {
+		finishProbe()
+		if overloadBefore != overloadProbeFingerprintOf(auth, probeModel) {
+			// The SDK does not track the overload episode; publish it.
+			transition.SchedulingChanged = true
+			transition.RequiresAuthority = true
+		}
+	}()
+	if ignoreResult {
 		return transition
 	}
 	if isTokenVersionFencedResult(result) && AuthIsNewerThanObserved(auth, result.AccessTokenSHA256) {
@@ -259,10 +282,15 @@ func (m *Manager) applyResultTransition(auth *Auth, result Result, resultModel s
 	refreshRuntimeBlocked := auth.RuntimeRefreshBlocked
 
 	genericCodex429Changed := observeGenericCodex429(auth, &result, resultModel, now, disableCooling)
+	prepareTransientRetryHint(auth, &result, resultModel, now, disableCooling)
 	transition.CredentialFeedback = m.applySDKResult(auth, result, resultModel, now, disableCooling)
+	finishOverloadResult(auth, result, resultModel, disableCooling)
 	if genericCodex429Changed {
 		// Other Home nodes share the cross-model observation window.
 		transition.SchedulingChanged = true
+		transition.RequiresAuthority = true
+	}
+	if overloadResultNeedsAuthority(auth, result, resultModel) {
 		transition.RequiresAuthority = true
 	}
 	if state := auth.ModelStates[resultModel]; state != nil {
@@ -786,6 +814,11 @@ func NewReportedResult(authIndex, provider, model string, failure sdkusage.Failu
 		message = fmt.Sprintf("request failed with status %d", statusCode)
 	}
 	retryAfter, resetAt := feedback.FailureRetryHints(provider, failure)
+	if retryAfter == nil && resetAt == nil {
+		// Workers that predate classified hints embed Retry-After headers in
+		// the JSON error body, including for transient 408/5xx failures.
+		retryAfter, resetAt = parseUsageRetryHints(provider, body, statusCode)
+	}
 	return Result{
 		AuthIndex:       authIndex,
 		Provider:        provider,

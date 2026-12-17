@@ -461,3 +461,97 @@ func TestRecordUsagePayloadPlain502StillCooldowns(t *testing.T) {
 		t.Fatalf("plain 502 must keep cooldown, state=%#v", state)
 	}
 }
+
+func TestUsageSelectionCompletesOnlyMatchingProbe(t *testing.T) {
+	a := &coreauth.Auth{ID: "usage-probe", Index: "usage-probe", Provider: "codex", Status: coreauth.StatusActive,
+		ModelStates: map[string]*coreauth.ModelState{"sol": {OverloadLevel: 1, ProbeID: "probe:current", ProbeUntil: time.Now().Add(time.Minute)}},
+	}
+	rt := newUsageResultTestRuntime(t, a)
+	t.Cleanup(rt.coreManager.Shutdown)
+	for _, id := range []string{"probe:previous", "probe:current"} {
+		payload := fmt.Sprintf(`{"auth_index":"usage-probe","provider":"codex","model":"sol","selection_id":%q}`, id)
+		if err := rt.RecordUsagePayload(context.Background(), payload); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := rt.coreManager.GetByID(a.ID)
+		if got.ModelStates["sol"].ProbeUntil.IsZero() != (id == "probe:current") {
+			t.Fatalf("unexpected probe state after %s: %+v", id, got.ModelStates["sol"])
+		}
+	}
+}
+
+func TestRecordUsagePayloadInFlight200DoesNotClear502RetryAfterCooldown(t *testing.T) {
+	auth := &coreauth.Auth{
+		ID:       "usage-inflight-502-auth",
+		Index:    "usage-inflight-502-index",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+	}
+	rt := newUsageResultTestRuntime(t, auth)
+
+	base := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Millisecond)
+	inFlightStarted := base
+	failStarted := base.Add(1500 * time.Millisecond)
+	failLatencyMS := int64(822)
+	failObserved := failStarted.Add(time.Duration(failLatencyMS) * time.Millisecond)
+
+	// 1. Fast 502 server_is_overloaded with retry-after: 338s establishes cooldown.
+	errFail := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": %d,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": true,
+		"fail": {
+			"status_code": 502,
+			"body": "{\"error\":{\"message\":\"Our servers are currently overloaded. Please try again later.\",\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"338\",\"retry-after-ms\":\"338000\"}}}"
+		}
+	}`, failStarted.Format(time.RFC3339Nano), failLatencyMS))
+	if errFail != nil {
+		t.Fatalf("RecordUsagePayload(502) error = %v", errFail)
+	}
+
+	cooled, _ := rt.coreManager.GetByID(auth.ID)
+	wantDeadline := failObserved.Add(5 * time.Minute)
+	if st := cooled.ModelStates["gpt-6-luna"]; st == nil || !st.Unavailable || !st.NextRetryAfter.Equal(wantDeadline) {
+		t.Fatalf("expected 5m 502 overload cooldown until %v, got %#v", wantDeadline, st)
+	}
+
+	// 2. Earlier-started streaming 200 completes 15s later and must NOT clear cooldown.
+	errInFlight := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": 17733,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": false
+	}`, inFlightStarted.Format(time.RFC3339Nano)))
+	if errInFlight != nil {
+		t.Fatalf("RecordUsagePayload(in-flight 200) error = %v", errInFlight)
+	}
+
+	afterInFlight, _ := rt.coreManager.GetByID(auth.ID)
+	if st := afterInFlight.ModelStates["gpt-6-luna"]; st == nil || !st.Unavailable || !st.NextRetryAfter.Equal(wantDeadline) {
+		t.Fatalf("in-flight 200 cleared 502 retry-after cooldown: %#v", st)
+	}
+
+	// 3. A newer request started strictly after failObserved DOES clear cooldown.
+	freshStarted := failObserved.Add(2 * time.Second)
+	errFresh := rt.RecordUsagePayload(context.Background(), fmt.Sprintf(`{
+		"timestamp": %q,
+		"latency_ms": 500,
+		"auth_index": "usage-inflight-502-index",
+		"provider": "codex",
+		"model": "gpt-6-luna",
+		"failed": false
+	}`, freshStarted.Format(time.RFC3339Nano)))
+	if errFresh != nil {
+		t.Fatalf("RecordUsagePayload(fresh 200) error = %v", errFresh)
+	}
+
+	cleared, _ := rt.coreManager.GetByID(auth.ID)
+	if st := cleared.ModelStates["gpt-6-luna"]; st == nil || st.Unavailable || !st.NextRetryAfter.IsZero() {
+		t.Fatalf("fresh 200 did not clear cooldown: %#v", st)
+	}
+}
