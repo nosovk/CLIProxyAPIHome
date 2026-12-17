@@ -286,6 +286,13 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time, reasons ...*
 		}
 		return true, blockReasonOther, auth.NextRetryAfter
 	}
+	if until, leased := modelOverloadProbeBlocked(auth, model, now); leased {
+		// One recovery request owns an overloaded model until it reports.
+		if len(reasons) > 0 && reasons[0] != nil {
+			reasons[0].Other++
+		}
+		return true, blockReasonOther, until
+	}
 	base := sdkSchedulingBase(auth)
 	blocked, reason, next := sdk.ProjectedModelAvailability(&base, auth.ModelStates, auth.CredentialCooldowns, sdkModelState, model, now)
 	if blocked && len(reasons) > 0 {
