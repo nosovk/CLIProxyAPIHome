@@ -58,6 +58,45 @@ func TestGenericCodex429EscalatesAcrossDistinctModels(t *testing.T) {
 	}
 }
 
+func TestGenericCodex429HonorsUpstreamRetryHint(t *testing.T) {
+	hint := 40 * time.Second
+	for name, set := range map[string]func(*Result){
+		"retry after": func(r *Result) { r.RetryAfter = &hint },
+		"reset at":    func(r *Result) { at := time.Now().Add(hint); r.ResetAt = &at },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const authID = "auth-generic-codex-429-hint"
+			store := &fakeMutatorStore{persisted: &Auth{ID: authID, Index: authID, Provider: "codex", Status: StatusActive}}
+			node := newHomeNodeManager(t, store, authID)
+			start := time.Now()
+			for _, model := range []string{"gpt-5", "gpt-5-mini"} {
+				result := genericCodex429Result(authID, model)
+				set(&result)
+				node.MarkResult(context.Background(), result)
+			}
+			got := store.persistedSnapshot()
+			if got.Quota.Scope != quotaScopeCredential || !got.Quota.Exceeded {
+				t.Fatalf("quota = %#v, want a credential-wide cooldown", got.Quota)
+			}
+			if rest := got.Quota.NextRecoverAt.Sub(start); rest < hint-time.Second || rest > hint+5*time.Second {
+				t.Fatalf("credential rests %v, want the upstream hint %v", rest, hint)
+			}
+			if blocked, _, _ := isAuthBlockedForModel(got, "gpt-5", start.Add(hint+6*time.Second)); blocked {
+				t.Fatal("credential is still blocked after the upstream hint elapsed")
+			}
+
+			// A shorter later hint must not shorten the open cooldown.
+			short := time.Second
+			late := genericCodex429Result(authID, "gpt-5")
+			late.RetryAfter = &short
+			node.MarkResult(context.Background(), late)
+			if after := store.persistedSnapshot().Quota.NextRecoverAt; after.Before(got.Quota.NextRecoverAt.Add(-time.Second)) {
+				t.Fatalf("cooldown shortened from %v to %v", got.Quota.NextRecoverAt, after)
+			}
+		})
+	}
+}
+
 func TestGenericCodex429SameModelDoesNotEscalate(t *testing.T) {
 	const authID = "auth-generic-codex-same-model"
 	store := &fakeMutatorStore{persisted: &Auth{ID: authID, Index: authID, Provider: "codex", Status: StatusActive}}

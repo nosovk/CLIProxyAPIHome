@@ -555,3 +555,33 @@ func TestRecordUsagePayloadInFlight200DoesNotClear502RetryAfterCooldown(t *testi
 		t.Fatalf("fresh 200 did not clear cooldown: %#v", st)
 	}
 }
+
+func TestRecordUsagePayloadCodexRouteLimitRestsForUpstreamHint(t *testing.T) {
+	auth := &coreauth.Auth{ID: "usage-codex-route-auth", Index: "usage-codex-route-index", Provider: "codex", Status: coreauth.StatusActive}
+	rt := newUsageResultTestRuntime(t, auth)
+
+	before := time.Now()
+	for _, model := range []string{"gpt-6-astra", "gpt-6.2-sol"} {
+		if err := rt.RecordUsagePayload(context.Background(), `{
+			"auth_index": "usage-codex-route-index",
+			"provider": "codex",
+			"model": "`+model+`",
+			"failed": true,
+			"fail": {
+				"status_code": 429,
+				"retry_after_ns": 51000000000,
+				"body": "{\"detail\":\"Rate limit exceeded\",\"error\":{\"code\":\"route_rate_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}"
+			}
+		}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, ok := rt.coreManager.GetByID(auth.ID)
+	if !ok || got == nil || !got.Quota.Exceeded {
+		t.Fatalf("auth after two route limits = %#v, want a credential-wide cooldown", got)
+	}
+	if rest := got.Quota.NextRecoverAt.Sub(before); rest < 50*time.Second || rest > 55*time.Second {
+		t.Fatalf("credential rests %v, want the upstream's 51s", rest)
+	}
+}

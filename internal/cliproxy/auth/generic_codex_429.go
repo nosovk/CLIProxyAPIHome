@@ -87,8 +87,9 @@ func recordGenericCodex429(auth *Auth, resultModel string, now time.Time) bool {
 // observeGenericCodex429 updates the shared cross-model observation window
 // before the SDK applies the result. A generic Codex 429 on a second distinct
 // model inside the window is reported to the SDK as a credential-scoped
-// failure with a bounded retry hint, so the whole credential cools down
-// through the same feedback path as an explicit credential quota. A success
+// failure with a retry hint, so the whole credential cools down through the
+// same feedback path as an explicit credential quota. The upstream's own hint
+// decides how long; genericCodex429Cooldown applies only without one. A success
 // discards the observation window. The boolean reports whether the window
 // changed and must be published to other Home nodes.
 func observeGenericCodex429(auth *Auth, result *Result, resultModel string, now time.Time, disableCooling bool) bool {
@@ -105,7 +106,7 @@ func observeGenericCodex429(auth *Auth, result *Result, resultModel string, now 
 	}
 	before := genericCodex429FingerprintOf(auth.GenericCodex429)
 	if recordGenericCodex429(auth, resultModel, now) {
-		cooldown := genericCodex429Cooldown
+		cooldown := genericCodex429Delay(*result, now)
 		if credentialQuotaActive(auth, now) {
 			if remaining := auth.Quota.NextRecoverAt.Sub(now); remaining > cooldown {
 				cooldown = remaining
@@ -116,6 +117,19 @@ func observeGenericCodex429(auth *Auth, result *Result, resultModel string, now 
 		result.ResetAt = nil
 	}
 	return before != genericCodex429FingerprintOf(auth.GenericCodex429)
+}
+
+// genericCodex429Delay returns how long the credential must rest. Codex limits
+// tokens per minute and says when that minute ends, so resting longer would
+// leave most of the credential's throughput unused.
+func genericCodex429Delay(result Result, now time.Time) time.Duration {
+	if result.RetryAfter != nil && *result.RetryAfter > 0 {
+		return *result.RetryAfter
+	}
+	if at := result.eventTime(now); result.ResetAt != nil && result.ResetAt.After(at) {
+		return result.ResetAt.Sub(at)
+	}
+	return genericCodex429Cooldown
 }
 
 type genericCodex429Fingerprint struct {
