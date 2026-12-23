@@ -137,6 +137,17 @@ func withConcurrencyTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.
 	if db.Dialector != nil && db.Dialector.Name() == "sqlite" {
 		sqliteConcurrencyTransactionMu.Lock()
 		defer sqliteConcurrencyTransactionMu.Unlock()
+		callback := fn
+		fn = func(tx *gorm.DB) error {
+			// Equivalent to BEGIN IMMEDIATE, which gorm cannot request for one
+			// transaction. SQLite ignores busy_timeout when a transaction that
+			// already reads upgrades to a write behind another writer, so take
+			// the write lock first. The statement matches no row.
+			if _, errLock := tx.Statement.ConnPool.ExecContext(tx.Statement.Context, "UPDATE session_affinity SET revision = revision WHERE 0"); errLock != nil {
+				return errLock
+			}
+			return callback(tx)
+		}
 	}
 	return db.WithContext(contextOrBackground(ctx)).Transaction(fn)
 }
