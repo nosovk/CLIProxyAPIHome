@@ -14,6 +14,30 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// Warning timers can log while a test inspects the standard logger's output.
+type transactionLogBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *transactionLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *transactionLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+func (b *transactionLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buffer.Reset()
+}
+
 func TestTransactionStatsSummary(t *testing.T) {
 	var output bytes.Buffer
 	logger := log.StandardLogger()
@@ -162,7 +186,7 @@ func TestTransactionStatsHomeWriteBatch(t *testing.T) {
 
 func TestTransactionStatsRateLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var output bytes.Buffer
+		var output transactionLogBuffer
 		logger := log.StandardLogger()
 		oldOutput, oldLevel := logger.Out, logger.GetLevel()
 		logger.SetOutput(&output)

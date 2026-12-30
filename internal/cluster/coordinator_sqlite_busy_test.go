@@ -33,15 +33,22 @@ func TestCoordinatorSurvivesTransientSQLiteLock(t *testing.T) {
 		t.Fatal(errInitialize)
 	}
 	startCtx, cancelStart := context.WithCancel(ctx)
-	startDone := make(chan error, 1)
-	go func() { startDone <- coordinator.Start(startCtx) }()
+	startDone := make(chan struct{})
+	var errStart error
+	go func() {
+		defer close(startDone)
+		errStart = coordinator.Start(startCtx)
+	}()
 	stop := func() error {
 		cancelStart()
-		return <-startDone
+		<-startDone
+		return errStart
 	}
+	defer stop()
 
 	// Another process, such as Litestream, takes the write lock between heartbeats.
-	other, errOther := sql.Open("sqlite", path+"?_pragma=busy_timeout(0)")
+	// Give the lock holder time to acquire it even under the race detector.
+	other, errOther := sql.Open("sqlite", path+"?_pragma=busy_timeout(1000)")
 	if errOther != nil {
 		t.Fatal(errOther)
 	}
@@ -65,7 +72,7 @@ func TestCoordinatorSurvivesTransientSQLiteLock(t *testing.T) {
 			t.Fatal(errCommit)
 		}
 		select {
-		case errStart := <-startDone:
+		case <-startDone:
 			t.Fatalf("coordinator stopped on transient lock contention: %v", errStart)
 		default:
 		}

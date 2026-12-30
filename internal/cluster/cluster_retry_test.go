@@ -25,6 +25,15 @@ func TestClusterRetryBoundAndCancellation(t *testing.T) {
 			attempts int
 		}{
 			{lock, 3},
+			{codedTestError(5), 3},
+			{codedTestError(6), 3},
+			{fmt.Errorf("sqlite snapshot: %w", codedTestError(517)), 3},
+			{errors.Join(codedTestError(5), lock), 3},
+			{errors.Join(codedTestError(5), errors.New("permanent")), 1},
+			{fmt.Errorf("sqlite: %w", errors.Join(codedTestError(517), sql.ErrTxDone)), 1},
+			{errors.Join(codedTestError(5), context.Canceled), 1},
+			{errors.Join(codedTestError(5), ErrHomeIncarnationFenced), 1},
+			{codedTestError(19), 1},
 			{context.DeadlineExceeded, 3},
 			{errors.Join(sql.ErrTxDone, context.DeadlineExceeded), 3},
 			{fmt.Errorf("election: %w", errors.Join(context.DeadlineExceeded, fmt.Errorf("commit: %w", sql.ErrTxDone))), 3},
